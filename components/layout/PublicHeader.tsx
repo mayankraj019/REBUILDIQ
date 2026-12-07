@@ -16,17 +16,14 @@ export interface PublicHeaderProps {
 }
 
 export const PublicHeader: React.FC<PublicHeaderProps> = ({ user = null }) => {
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [openMenuPath, setOpenMenuPath] = useState<string | null>(null);
   const pathname = usePathname();
-
-  useEffect(() => {
-    setMobileMenuOpen(false);
-  }, [pathname]);
+  const mobileMenuOpen = openMenuPath === pathname;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setMobileMenuOpen(false);
+        setOpenMenuPath(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -105,7 +102,7 @@ export const PublicHeader: React.FC<PublicHeaderProps> = ({ user = null }) => {
           aria-expanded={mobileMenuOpen}
           aria-controls="public-mobile-nav"
           aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
-          onClick={() => setMobileMenuOpen((prev) => !prev)}
+          onClick={() => setOpenMenuPath((prev) => (prev === pathname ? null : pathname))}
         >
           {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
         </button>
@@ -120,21 +117,21 @@ export const PublicHeader: React.FC<PublicHeaderProps> = ({ user = null }) => {
         >
           <Link
             href="/#workflow"
-            onClick={() => setMobileMenuOpen(false)}
+            onClick={() => setOpenMenuPath(null)}
             className="block px-3 py-2 rounded-md text-sm font-medium text-navy-500 hover:bg-cream-100"
           >
             Workflow
           </Link>
           <Link
             href="/#evidence-vs-inference"
-            onClick={() => setMobileMenuOpen(false)}
+            onClick={() => setOpenMenuPath(null)}
             className="block px-3 py-2 rounded-md text-sm font-medium text-navy-500 hover:bg-cream-100"
           >
             Architecture
           </Link>
           <Link
             href="/design-system"
-            onClick={() => setMobileMenuOpen(false)}
+            onClick={() => setOpenMenuPath(null)}
             className="block px-3 py-2 rounded-md text-sm font-medium text-navy-500 hover:bg-cream-100"
           >
             Design System
@@ -143,12 +140,12 @@ export const PublicHeader: React.FC<PublicHeaderProps> = ({ user = null }) => {
           <div className="pt-2 border-t border-cream-200 flex flex-col space-y-2">
             {user ? (
               <>
-                <Link href="/dashboard" onClick={() => setMobileMenuOpen(false)}>
+                <Link href="/dashboard" onClick={() => setOpenMenuPath(null)}>
                   <Button variant="outline" size="md" className="w-full">
                     Open Dashboard
                   </Button>
                 </Link>
-                <Link href="/analysis/new" onClick={() => setMobileMenuOpen(false)}>
+                <Link href="/analysis/new" onClick={() => setOpenMenuPath(null)}>
                   <Button variant="primary" size="md" className="w-full">
                     New Analysis
                   </Button>
@@ -156,12 +153,12 @@ export const PublicHeader: React.FC<PublicHeaderProps> = ({ user = null }) => {
               </>
             ) : (
               <>
-                <Link href="/login" onClick={() => setMobileMenuOpen(false)}>
+                <Link href="/login" onClick={() => setOpenMenuPath(null)}>
                   <Button variant="outline" size="md" className="w-full">
                     Sign in
                   </Button>
                 </Link>
-                <Link href="/register" onClick={() => setMobileMenuOpen(false)}>
+                <Link href="/register" onClick={() => setOpenMenuPath(null)}>
                   <Button variant="primary" size="md" className="w-full">
                     Create Account
                   </Button>

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { Download, Copy, Check, FileText, FileCode2, FileJson, Archive } from 'lucide-react';
 import { AnalysisJobDetail } from '@/lib/analysis/types';
 import { Button } from '@/components/ui/Button';
@@ -26,6 +27,7 @@ function downloadTextFile(filename: string, content: string, mimeType: string) {
 }
 
 export const ExportInterfaceView: React.FC<ExportInterfaceViewProps> = ({ job }) => {
+  const router = useRouter();
   const [selectedFormat, setSelectedFormat] = useState<ExportFormatId>('prompts-md');
   const [copied, setCopied] = useState(false);
   const [zipMessage, setZipMessage] = useState<string | null>(null);
@@ -165,7 +167,7 @@ export default config;`;
         description="Complete an inspection and blueprint generation before exporting artifacts."
         actionLabel="Return to Details"
         onAction={() => {
-          window.location.href = `/analysis/${job.id}`;
+          router.push(`/analysis/${job.id}`);
         }}
       />
     );
@@ -193,7 +195,13 @@ export default config;`;
         );
         return;
       }
-      window.location.href = `/api/jobs/${job.id}/export?format=zip`;
+      const downloadUrl = `/api/jobs/${job.id}/export?format=zip`;
+      const anchor = document.createElement('a');
+      anchor.href = downloadUrl;
+      anchor.download = `${job.normalizedDomain || 'export'}-bundle.zip`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
     } catch {
       setZipMessage(
         'Server-generated ZIP export is disconnected until Phase 3/4 storage endpoints are built.'

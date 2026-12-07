@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useMemo, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   Copy,
   Check,
@@ -21,8 +22,15 @@ export interface PromptEditorViewProps {
 }
 
 export const PromptEditorView: React.FC<PromptEditorViewProps> = ({ job }) => {
-  const initialPhases: PromptPhaseItem[] = job.blueprint?.prompts ?? [];
-  const [phases, setPhases] = useState<PromptPhaseItem[]>(initialPhases);
+  const router = useRouter();
+  const initialPhases: PromptPhaseItem[] = useMemo(
+    () => job.blueprint?.prompts ?? [],
+    [job.blueprint?.prompts]
+  );
+  const [editedState, setEditedState] = useState<{
+    jobId: string;
+    phases: PromptPhaseItem[];
+  } | null>(null);
   const [selectedPhaseNum, setSelectedPhaseNum] = useState<number>(
     initialPhases[0]?.phase ?? 1
   );
@@ -31,20 +39,37 @@ export const PromptEditorView: React.FC<PromptEditorViewProps> = ({ job }) => {
   const [isSaving, setIsSaving] = useState(false);
 
   const draftStorageKey = `rebuildiq_prompt_draft_${job.id}`;
-
-  useEffect(() => {
-    try {
-      const saved = window.sessionStorage.getItem(draftStorageKey);
-      if (saved) {
-        const parsed = JSON.parse(saved) as PromptPhaseItem[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setPhases(parsed);
-        }
+  const rawSavedDraft = useSyncExternalStore(
+    (onStoreChange) => {
+      window.addEventListener('storage', onStoreChange);
+      return () => window.removeEventListener('storage', onStoreChange);
+    },
+    () => {
+      try {
+        return window.sessionStorage.getItem(draftStorageKey);
+      } catch {
+        return null;
       }
-    } catch {
-      // Ignore storage access errors
+    },
+    () => null
+  );
+
+  const phases: PromptPhaseItem[] = useMemo(() => {
+    if (editedState && editedState.jobId === job.id) {
+      return editedState.phases;
     }
-  }, [draftStorageKey]);
+    if (rawSavedDraft) {
+      try {
+        const parsed = JSON.parse(rawSavedDraft) as PromptPhaseItem[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      } catch {
+        // Ignore malformed storage draft
+      }
+    }
+    return initialPhases;
+  }, [editedState, job.id, rawSavedDraft, initialPhases]);
 
   if (!job.blueprint || initialPhases.length === 0) {
     return (
@@ -54,7 +79,7 @@ export const PromptEditorView: React.FC<PromptEditorViewProps> = ({ job }) => {
         description="Phased Antigravity prompts become editable here once the AI synthesis pipeline produces a blueprint."
         actionLabel="Return to Details"
         onAction={() => {
-          window.location.href = `/analysis/${job.id}`;
+          router.push(`/analysis/${job.id}`);
         }}
       />
     );
@@ -65,11 +90,12 @@ export const PromptEditorView: React.FC<PromptEditorViewProps> = ({ job }) => {
 
   const handlePromptChange = (newValue: string) => {
     setSaveNotice(null);
-    setPhases((prev) =>
-      prev.map((item) =>
+    setEditedState({
+      jobId: job.id,
+      phases: phases.map((item) =>
         item.phase === activePhase.phase ? { ...item, prompt: newValue } : item
-      )
-    );
+      ),
+    });
   };
 
   const handleCopy = async (text: string, id: string) => {
@@ -83,7 +109,7 @@ export const PromptEditorView: React.FC<PromptEditorViewProps> = ({ job }) => {
   };
 
   const handleReset = () => {
-    setPhases(initialPhases);
+    setEditedState({ jobId: job.id, phases: initialPhases });
     setSaveNotice('Reset all prompts back to original generated text.');
     try {
       window.sessionStorage.removeItem(draftStorageKey);

@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   Layers,
   Cpu,
@@ -84,6 +85,7 @@ const ComponentTreeNode: React.FC<{ node: ComponentNode; depth?: number }> = ({
 };
 
 export const BlueprintViewerView: React.FC<BlueprintViewerViewProps> = ({ job }) => {
+  const router = useRouter();
   const [sectionTab, setSectionTab] = useState<'components' | 'tokens' | 'interactions' | 'stack'>(
     'components'
   );
@@ -98,7 +100,7 @@ export const BlueprintViewerView: React.FC<BlueprintViewerViewProps> = ({ job })
         description="Structured reconstruction blueprints are synthesized after browser evidence extraction finishes in the AI pipeline."
         actionLabel="Return to Details & Progress"
         onAction={() => {
-          window.location.href = `/analysis/${job.id}`;
+          router.push(`/analysis/${job.id}`);
         }}
       />
     );

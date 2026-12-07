@@ -110,7 +110,7 @@ export const RevokeSessionInputSchema = z
 
 export const DeleteAccountInputSchema = z.object({
   confirmation: z.literal('DELETE', {
-    errorMap: () => ({ message: 'Type DELETE exactly to confirm account removal' }),
+    error: 'Type DELETE exactly to confirm account removal',
   }),
   currentPassword: z
     .string()

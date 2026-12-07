@@ -17,7 +17,7 @@ import { Alert } from '@/components/ui/Alert';
 
 export interface AnalysisWorkspaceShellProps {
   job: AnalysisJobSummary;
-  children: React.ReactNode;
+  children?: React.ReactNode;
 }
 
 export const AnalysisWorkspaceShell: React.FC<AnalysisWorkspaceShellProps> = ({

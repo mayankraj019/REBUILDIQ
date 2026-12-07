@@ -173,40 +173,42 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
   const [isCancelling, setIsCancelling] = useState(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
 
-  const [liveStatus, setLiveStatus] = useState<JobStatus>(job.status);
-  const [liveProgress, setLiveProgress] = useState<number>(job.progressPercent);
-  const [liveCompletedUnits, setLiveCompletedUnits] = useState<number>(
-    job.progressCompletedUnits ?? 0
-  );
-  const [liveTotalUnits, setLiveTotalUnits] = useState<number>(job.progressTotalUnits ?? 0);
-  const [liveStageLabel, setLiveStageLabel] = useState<string | null>(
-    job.currentStageLabel ?? null
-  );
-  const [liveAttemptCount, setLiveAttemptCount] = useState<number>(job.attemptCount ?? 0);
-  const [liveMaxAttempts, setLiveMaxAttempts] = useState<number>(job.maxAttempts ?? 3);
-  const [liveErrorCode, setLiveErrorCode] = useState<string | null>(job.errorCode);
-  const [liveErrorCategory, setLiveErrorCategory] = useState<string | null>(
-    job.errorCategory ?? null
-  );
-  const [liveErrorMessage, setLiveErrorMessage] = useState<string | null>(job.errorMessage);
-  const [liveAuditLogs, setLiveAuditLogs] = useState(job.auditLogs);
+  const [polledSnapshot, setPolledSnapshot] = useState<{
+    jobId: string;
+    status: JobStatus;
+    progressPercent: number;
+    completedUnits: number;
+    totalUnits: number;
+    stageLabel: string | null;
+    attemptCount: number;
+    maxAttempts: number;
+    errorCode: string | null;
+    errorCategory: string | null;
+    errorMessage: string | null;
+    auditLogs: AnalysisJobDetail['auditLogs'];
+  } | null>(null);
+  const [cancelledJobId, setCancelledJobId] = useState<string | null>(null);
+
+  const live = polledSnapshot?.jobId === job.id ? polledSnapshot : null;
+  const cancelledLocal = cancelledJobId === job.id;
+  const liveStatus: JobStatus = cancelledLocal ? 'CANCELLED' : (live?.status ?? job.status);
+  const liveProgress = live?.progressPercent ?? job.progressPercent;
+  const liveCompletedUnits = live?.completedUnits ?? (job.progressCompletedUnits ?? 0);
+  const liveTotalUnits = live?.totalUnits ?? (job.progressTotalUnits ?? 0);
+  const liveStageLabel = cancelledLocal
+    ? 'Cancelled by user'
+    : (live?.stageLabel ?? job.currentStageLabel ?? null);
+  const liveAttemptCount = live?.attemptCount ?? (job.attemptCount ?? 0);
+  const liveMaxAttempts = live?.maxAttempts ?? (job.maxAttempts ?? 3);
+  const liveErrorCode = live?.errorCode !== undefined ? live.errorCode : job.errorCode;
+  const liveErrorCategory =
+    live?.errorCategory !== undefined ? live.errorCategory : (job.errorCategory ?? null);
+  const liveErrorMessage =
+    live?.errorMessage !== undefined ? live.errorMessage : job.errorMessage;
+  const liveAuditLogs = live?.auditLogs ?? job.auditLogs;
 
   const isTerminalStatus = (s: JobStatus) =>
     s === 'COMPLETED' || s === 'FAILED' || s === 'CANCELLED';
-
-  useEffect(() => {
-    setLiveStatus(job.status);
-    setLiveProgress(job.progressPercent);
-    setLiveCompletedUnits(job.progressCompletedUnits ?? 0);
-    setLiveTotalUnits(job.progressTotalUnits ?? 0);
-    setLiveStageLabel(job.currentStageLabel ?? null);
-    setLiveAttemptCount(job.attemptCount ?? 0);
-    setLiveMaxAttempts(job.maxAttempts ?? 3);
-    setLiveErrorCode(job.errorCode);
-    setLiveErrorCategory(job.errorCategory ?? null);
-    setLiveErrorMessage(job.errorMessage);
-    setLiveAuditLogs(job.auditLogs);
-  }, [job]);
 
   useEffect(() => {
     if (job.isPreviewFixture || isTerminalStatus(liveStatus)) {
@@ -225,19 +227,20 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
         if (!snap || cancelled) return;
 
         const nextStatus = snap.job.status as JobStatus;
-        setLiveStatus(nextStatus);
-        setLiveProgress(snap.progress.percent);
-        setLiveCompletedUnits(snap.progress.completedUnits);
-        setLiveTotalUnits(snap.progress.totalUnits);
-        setLiveStageLabel(snap.progress.currentStageLabel);
-        setLiveAttemptCount(snap.job.attemptCount ?? 0);
-        setLiveMaxAttempts(snap.job.maxAttempts ?? 3);
-        setLiveErrorCode(snap.job.errorCode ?? null);
-        setLiveErrorCategory(snap.job.errorCategory ?? null);
-        setLiveErrorMessage(snap.job.errorMessage ?? null);
-        if (Array.isArray(snap.auditLogs)) {
-          setLiveAuditLogs(snap.auditLogs);
-        }
+        setPolledSnapshot({
+          jobId: job.id,
+          status: nextStatus,
+          progressPercent: snap.progress.percent,
+          completedUnits: snap.progress.completedUnits,
+          totalUnits: snap.progress.totalUnits,
+          stageLabel: snap.progress.currentStageLabel,
+          attemptCount: snap.job.attemptCount ?? 0,
+          maxAttempts: snap.job.maxAttempts ?? 3,
+          errorCode: snap.job.errorCode ?? null,
+          errorCategory: snap.job.errorCategory ?? null,
+          errorMessage: snap.job.errorMessage ?? null,
+          auditLogs: Array.isArray(snap.auditLogs) ? snap.auditLogs : job.auditLogs,
+        });
 
         if (isTerminalStatus(nextStatus)) {
           router.refresh();
@@ -258,7 +261,7 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [job.id, job.isPreviewFixture, liveStatus, router]);
+  }, [job.id, job.isPreviewFixture, job.auditLogs, liveStatus, router]);
 
   const effectiveStatus: JobStatus = job.isPreviewFixture
     ? previewState === 'running'
@@ -304,8 +307,7 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
         setActionMessage(payload?.error?.message || 'Unable to cancel analysis job.');
         return;
       }
-      setLiveStatus('CANCELLED');
-      setLiveStageLabel('Cancelled by user');
+      setCancelledJobId(job.id);
       router.refresh();
     } catch {
       setActionMessage('Network error while attempting to cancel analysis job.');
@@ -333,7 +335,7 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
         setIsDeleting(false);
         return;
       }
-      window.location.href = '/history';
+      router.push('/history');
     } catch {
       setDeleteDialogOpen(false);
       setActionMessage('Network error while attempting to delete analysis record.');

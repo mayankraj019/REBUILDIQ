@@ -29,7 +29,7 @@ export interface AppShellProps {
   user: AppShellUser;
   pageTitle?: string;
   breadcrumb?: Array<{ label: string; href?: string }>;
-  children: React.ReactNode;
+  children?: React.ReactNode;
 }
 
 const PRIMARY_NAV = [
@@ -46,17 +46,14 @@ export const AppShell: React.FC<AppShellProps> = ({
 }) => {
   const pathname = usePathname();
   const router = useRouter();
-  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [drawerOpenPath, setDrawerOpenPath] = useState<string | null>(null);
   const [isSigningOut, setIsSigningOut] = useState(false);
-
-  useEffect(() => {
-    setMobileDrawerOpen(false);
-  }, [pathname]);
+  const mobileDrawerOpen = drawerOpenPath === pathname;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setMobileDrawerOpen(false);
+        setDrawerOpenPath(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -86,7 +83,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           <Logo variant="horizontal" size="sm" asLink href="/dashboard" />
           <button
             type="button"
-            onClick={() => setMobileDrawerOpen(false)}
+            onClick={() => setDrawerOpenPath(null)}
             aria-label="Close navigation menu"
             className="lg:hidden p-1.5 rounded text-navy-400 hover:text-navy-600 hover:bg-cream-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-500"
           >
@@ -207,7 +204,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         >
           <div
             className="fixed inset-0 bg-navy-900/50"
-            onClick={() => setMobileDrawerOpen(false)}
+            onClick={() => setDrawerOpenPath(null)}
             aria-hidden="true"
           />
           <aside className="relative w-72 max-w-[85vw] h-full border-r border-cream-300 bg-white z-10 shadow-lg">
@@ -223,7 +220,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           <div className="flex items-center space-x-3 min-w-0">
             <button
               type="button"
-              onClick={() => setMobileDrawerOpen(true)}
+              onClick={() => setDrawerOpenPath(pathname)}
               aria-label="Open navigation menu"
               className="lg:hidden p-2 -ml-2 rounded-md text-navy-500 hover:bg-cream-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-500"
             >

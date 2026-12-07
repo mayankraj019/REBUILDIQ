@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   Globe,
   Monitor,
@@ -38,6 +39,7 @@ const VIEWPORT_OPTIONS: Array<{
 ];
 
 export const NewAnalysisForm: React.FC<NewAnalysisFormProps> = ({ initialUrl = '' }) => {
+  const router = useRouter();
   const [targetUrl, setTargetUrl] = useState(initialUrl);
   const [crawlDepth, setCrawlDepth] = useState<number>(1);
   const [viewports, setViewports] = useState<ViewportPreset[]>(['desktop', 'tablet', 'mobile']);
@@ -136,7 +138,7 @@ export const NewAnalysisForm: React.FC<NewAnalysisFormProps> = ({ initialUrl = '
 
       // If /api/jobs is wired in a later phase, navigate directly to the created job
       if (payload?.data?.job?.id) {
-        window.location.href = `/analysis/${payload.data.job.id}`;
+        router.push(`/analysis/${payload.data.job.id}`);
       }
     } catch {
       setBackendStatus({

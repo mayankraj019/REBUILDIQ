@@ -150,16 +150,19 @@ describe('RebuildIQ Application Interface & Routing Verification', () => {
     expect(publicHtml).toContain('Primary Navigation');
 
     const shellHtml = renderToStaticMarkup(
-      React.createElement(AppShell, {
-        user: {
-          id: 'u1',
-          name: 'Mayank Raj',
-          email: 'mayank@rebuildiq.dev',
-          role: 'USER',
+      React.createElement(
+        AppShell,
+        {
+          user: {
+            id: 'u1',
+            name: 'Mayank Raj',
+            email: 'mayank@rebuildiq.dev',
+            role: 'USER',
+          },
+          pageTitle: 'Dashboard',
         },
-        pageTitle: 'Dashboard',
-        children: React.createElement('div', null, 'Workspace Body'),
-      })
+        React.createElement('div', null, 'Workspace Body')
+      )
     );
     expect(shellHtml).toContain('Dashboard');
     expect(shellHtml).toContain('Analysis History');
@@ -225,10 +228,11 @@ describe('RebuildIQ Application Interface & Routing Verification', () => {
 
   it('should render analysis workspace screens cleanly with preview fixture notice, evidence/inference badges, prompts, exports, and settings', () => {
     const workspaceHtml = renderToStaticMarkup(
-      React.createElement(AnalysisWorkspaceShell, {
-        job: UI_PREVIEW_FIXTURE,
-        children: React.createElement(AnalysisOverviewView, { job: UI_PREVIEW_FIXTURE }),
-      })
+      React.createElement(
+        AnalysisWorkspaceShell,
+        { job: UI_PREVIEW_FIXTURE },
+        React.createElement(AnalysisOverviewView, { job: UI_PREVIEW_FIXTURE })
+      )
     );
     expect(workspaceHtml).toContain('Sample UI Preview Fixture');
     expect(workspaceHtml).toContain('Observed Ground Truth Inspector');
