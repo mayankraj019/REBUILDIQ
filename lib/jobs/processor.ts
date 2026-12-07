@@ -5,8 +5,18 @@ import type {
   SaveAnalysisAndBlueprintInput,
 } from '@/lib/db/types';
 import type { ViewportPreset } from '@/lib/analysis/types';
-import { sha256Hex } from '@/lib/db/state-machine';
+import { normalizeDomainFromUrl, normalizePageUrl, sha256Hex } from '@/lib/db/state-machine';
 import { logger } from '@/lib/logger';
+import {
+  classifyAndFilterCandidateLinks,
+  type DynamicNavigationSignals,
+  type ExtractedLinkCandidate,
+} from '@/lib/inspection/discovery';
+import {
+  buildDiscoveryCoverageReport,
+  type DiscoveryCoverageSummary,
+  type RouteInventoryEntry,
+} from '@/lib/inspection/layout-analyzer';
 import {
   CategorizedJobError,
   JobCancelledError,
@@ -17,7 +27,7 @@ import {
 import { orchestrationMetrics } from './metrics';
 import { calculateTotalWorkUnits, defaultStageLabelForStatus } from './progress';
 import { getResourceLimitsFromEnv, type JobResourceLimits } from './quotas';
-import { validatePublicTargetUrl, type DnsLookupFn } from './ssrf';
+import { validatePublicTargetUrl, type DnsLookupFn, type SsrfValidationOptions } from './ssrf';
 
 const log = logger.forContext('JobProcessor');
 
@@ -40,6 +50,9 @@ export interface ExecutionContext {
 export interface InspectedPageArtifact {
   evidence: RecordPageEvidenceInput;
   discoveredLinks?: string[];
+  linkCandidates?: ExtractedLinkCandidate[];
+  dynamicSignals?: DynamicNavigationSignals;
+  blockedEgressAttempts?: Array<{ url: string; code: string; reason: string }>;
   httpStatus?: number;
 }
 
@@ -53,8 +66,10 @@ export interface JobExecutionBackend {
   ): Promise<InspectedPageArtifact>;
   synthesizeBlueprint(
     ctx: ExecutionContext,
-    collectedEvidence: RecordPageEvidenceInput[]
+    collectedEvidence: RecordPageEvidenceInput[],
+    discoveryReport?: DiscoveryCoverageSummary
   ): Promise<SaveAnalysisAndBlueprintInput>;
+  getSsrfValidationOptions?: () => SsrfValidationOptions | undefined;
 }
 
 const VIEWPORT_DIMENSIONS: Record<ViewportPreset, { width: number; height: number; dbType: 'DESKTOP' | 'TABLET' | 'MOBILE' }> = {
@@ -217,7 +232,8 @@ export class DefaultAnalysisBackend implements JobExecutionBackend {
 
   async synthesizeBlueprint(
     ctx: ExecutionContext,
-    collectedEvidence: RecordPageEvidenceInput[]
+    collectedEvidence: RecordPageEvidenceInput[],
+    discoveryReport?: DiscoveryCoverageSummary
   ): Promise<SaveAnalysisAndBlueprintInput> {
     throwIfAborted(ctx.signal);
 
@@ -237,7 +253,9 @@ export class DefaultAnalysisBackend implements JobExecutionBackend {
         surface: '#F4EDE0',
         accent: '#FF6B5B',
       },
-      evidenceCoverage: {
+      evidenceCoverage: discoveryReport ?? {
+        coverageMode: 'PARTIAL_CONTROLLED',
+        isExhaustive: false,
         inspectedPages: inspectedCount,
         totalScreenshots,
         viewports: ctx.viewports,
@@ -483,25 +501,102 @@ export class AnalysisJobProcessor {
         abortController.signal
       );
 
-      const pageQueue: Array<{ url: string; depth: number; isEntry: boolean }> = [
-        { url: targetUrl, depth: 0, isEntry: true },
+      const ssrfOptions = this.backend.getSsrfValidationOptions?.();
+      const jobDeadlineMs = startedAtMs + timeoutMs;
+      const minSynthesisReserveMs = Math.min(2_500, Math.floor(timeoutMs * 0.15));
+
+      const entryNormalized = normalizePageUrl(targetUrl);
+      const pageQueue: Array<{
+        url: string;
+        normalizedUrl: string;
+        depth: number;
+        isEntry: boolean;
+        inHeaderOrNav?: boolean;
+        discoveredFrom?: string | null;
+      }> = [
+        {
+          url: targetUrl,
+          normalizedUrl: entryNormalized,
+          depth: 0,
+          isEntry: true,
+          inHeaderOrNav: true,
+          discoveredFrom: null,
+        },
       ];
-      const visited = new Set<string>();
+
+      const visitedRequestUrls = new Set<string>();
+      const visitedFinalUrls = new Set<string>();
+      const knownCanonicalUrls = new Set<string>([entryNormalized]);
       const collectedEvidence: RecordPageEvidenceInput[] = [];
+      const routeInventory: RouteInventoryEntry[] = [];
+      const limitsHit = new Set<string>();
+      const aggregatedDynamicSignals: DynamicNavigationSignals = {
+        hasClientSideRouting: false,
+        frameworkHint: null,
+        interactiveNavButtonCount: 0,
+        hashRouteCount: 0,
+      };
+      let duplicateLinksCollapsedCount = 0;
+      let externalLinksIgnoredCount = 0;
+      let securityBlockedCount = 0;
+
+      const MAX_PERSISTED_SKIP_RECORDS = 30;
+      let persistedSkipCount = 0;
 
       // Transition to EXTRACTING_EVIDENCE
       await this.repo.transitionWorkerStage(jobId, workerId, 'EXTRACTING_EVIDENCE', {
         progressCompletedUnits: completedUnits,
         progressTotalUnits: totalUnits,
         currentStageLabel: defaultStageLabelForStatus('EXTRACTING_EVIDENCE'),
-        message: `Target network policy verified; inspecting up to ${ctx.maxPages} page(s)`,
+        message: `Target network policy verified; inspecting up to ${ctx.maxPages} page(s) at max depth ${crawlDepth}`,
       });
 
-      while (pageQueue.length > 0 && visited.size < ctx.maxPages) {
+      while (pageQueue.length > 0 && visitedRequestUrls.size < ctx.maxPages) {
         throwIfAborted(abortController.signal);
         const current = pageQueue.shift()!;
-        if (visited.has(current.url)) continue;
-        visited.add(current.url);
+        if (visitedRequestUrls.has(current.normalizedUrl)) {
+          duplicateLinksCollapsedCount += 1;
+          continue;
+        }
+
+        // Enforce remaining job time budget before navigating secondary discovered routes
+        const remainingJobMs = jobDeadlineMs - Date.now();
+        if (!current.isEntry && remainingJobMs <= minSynthesisReserveMs) {
+          limitsHit.add('TIME_BUDGET_REACHED');
+          const unvisitedBudgetPages = [current, ...pageQueue];
+          for (const skippedPage of unvisitedBudgetPages) {
+            if (persistedSkipCount < MAX_PERSISTED_SKIP_RECORDS) {
+              await this.repo.upsertDiscoveredPage(jobId, userId, {
+                url: skippedPage.url,
+                depth: skippedPage.depth,
+                isEntryPage: false,
+                errorCode: 'TIME_BUDGET_REACHED',
+                status: 'SKIPPED',
+              });
+              persistedSkipCount += 1;
+            }
+            routeInventory.push({
+              url: skippedPage.url,
+              normalizedUrl: skippedPage.normalizedUrl,
+              depth: skippedPage.depth,
+              isEntryPage: false,
+              classification: 'SKIPPED',
+              status: 'SKIPPED',
+              httpStatus: null,
+              pageTitle: null,
+              layoutType: null,
+              metaSummary: {},
+              screenshotCount: 0,
+              errorCode: 'TIME_BUDGET_REACHED',
+              reason: 'Skipped due to job execution time budget',
+              discoveredFrom: skippedPage.discoveredFrom ?? null,
+            });
+          }
+          pageQueue.length = 0;
+          break;
+        }
+
+        visitedRequestUrls.add(current.normalizedUrl);
 
         const leaseState = await this.repo.checkWorkerLeaseAndCancellation(jobId, workerId);
         if (leaseState.cancelRequested) throw new JobCancelledError('Job cancelled during inspection');
@@ -525,6 +620,25 @@ export class AnalysisJobProcessor {
 
         let artifact: InspectedPageArtifact;
         try {
+          // Enforce destination & SSRF checks on EVERY discovered navigation before page visit
+          if (!current.isEntry) {
+            await runWithStageTimeout(
+              (stageSignal) =>
+                this.backend.validateTarget({
+                  ...ctx,
+                  targetUrl: current.url,
+                  signal: stageSignal,
+                }),
+              Math.min(3000, ctx.pageTimeoutMs),
+              'DNS_TIMEOUT',
+              abortController.signal
+            );
+          }
+
+          const effectivePageTimeout = current.isEntry
+            ? ctx.pageTimeoutMs
+            : Math.max(500, Math.min(ctx.pageTimeoutMs, jobDeadlineMs - Date.now() - minSynthesisReserveMs));
+
           artifact = await runWithStageTimeout(
             (stageSignal) =>
               this.backend.inspectPage(
@@ -533,13 +647,11 @@ export class AnalysisJobProcessor {
                 current.depth,
                 current.isEntry
               ),
-            ctx.pageTimeoutMs,
+            effectivePageTimeout,
             'PAGE_NAVIGATION_TIMEOUT',
             abortController.signal
           );
         } catch (pageErr) {
-          // For secondary linked pages (depth > 0), record inaccessible content cleanly
-          // instead of aborting the entire job — unless SSRF, lease loss, or cancellation occurred.
           const errCode = (pageErr as { code?: string })?.code;
           const isSecurityOrControlAbort =
             pageErr instanceof JobCancelledError ||
@@ -547,15 +659,42 @@ export class AnalysisJobProcessor {
             errCode === 'SSRF_VIOLATION' ||
             errCode === 'SSRF_REDIRECT_BLOCKED';
 
-          if (!current.isEntry && !isSecurityOrControlAbort) {
-            const classifiedPageErr = classifyJobError(pageErr);
+          const classifiedPageErr = classifyJobError(pageErr);
+          const httpErrStatus = (pageErr as { statusCode?: number })?.statusCode ?? null;
+
+          if (!current.isEntry || isSecurityOrControlAbort) {
             await this.repo.upsertDiscoveredPage(jobId, userId, {
               url: current.url,
               depth: current.depth,
-              isEntryPage: false,
-              httpStatus: (pageErr as { statusCode?: number })?.statusCode ?? null,
+              isEntryPage: current.isEntry,
+              httpStatus: httpErrStatus,
               errorCode: classifiedPageErr.code,
               status: 'FAILED',
+            });
+          }
+
+          if (errCode === 'SSRF_VIOLATION' || errCode === 'SSRF_REDIRECT_BLOCKED') {
+            securityBlockedCount += 1;
+            limitsHit.add('SECURITY_POLICY_ABORT');
+          }
+
+          if (!current.isEntry && !isSecurityOrControlAbort) {
+            routeInventory.push({
+              url: current.url,
+              normalizedUrl: current.normalizedUrl,
+              discoveredPageId: discovered.id,
+              depth: current.depth,
+              isEntryPage: false,
+              classification: 'FAILED',
+              status: 'FAILED',
+              httpStatus: httpErrStatus,
+              pageTitle: null,
+              layoutType: null,
+              metaSummary: {},
+              screenshotCount: 0,
+              errorCode: classifiedPageErr.code,
+              reason: classifiedPageErr.message,
+              discoveredFrom: current.discoveredFrom ?? null,
             });
             completedUnits += 1;
             continue;
@@ -563,12 +702,90 @@ export class AnalysisJobProcessor {
           throw pageErr;
         }
 
-        await this.repo.recordPageEvidenceAndScreenshots(jobId, userId, {
+        if (artifact.blockedEgressAttempts && artifact.blockedEgressAttempts.length > 0) {
+          securityBlockedCount += artifact.blockedEgressAttempts.length;
+        }
+
+        const landedUrl = artifact.evidence.pageUrl || current.url;
+        const landedNormalized = normalizePageUrl(landedUrl);
+        const landedDomain = normalizeDomainFromUrl(landedNormalized);
+
+        // Guard secondary discovered links from escaping authorized domain via cross-origin redirects
+        if (!current.isEntry && landedDomain !== ctx.normalizedDomain) {
+          externalLinksIgnoredCount += 1;
+          await this.repo.upsertDiscoveredPage(jobId, userId, {
+            url: current.url,
+            depth: current.depth,
+            isEntryPage: false,
+            httpStatus: artifact.httpStatus ?? 302,
+            errorCode: 'EXTERNAL_REDIRECT_SKIPPED',
+            status: 'SKIPPED',
+          });
+          routeInventory.push({
+            url: current.url,
+            normalizedUrl: current.normalizedUrl,
+            finalUrl: landedNormalized,
+            discoveredPageId: discovered.id,
+            depth: current.depth,
+            isEntryPage: false,
+            classification: 'EXTERNAL',
+            status: 'SKIPPED',
+            httpStatus: artifact.httpStatus ?? 302,
+            pageTitle: null,
+            layoutType: null,
+            metaSummary: {},
+            screenshotCount: 0,
+            errorCode: 'EXTERNAL_REDIRECT_SKIPPED',
+            reason: `Redirected off target domain to ${landedDomain}`,
+            discoveredFrom: current.discoveredFrom ?? null,
+          });
+          completedUnits += 1;
+          continue;
+        }
+
+        // Deduplicate post-redirect routes (e.g. /old-pricing -> /pricing already captured)
+        if (!current.isEntry && visitedFinalUrls.has(landedNormalized)) {
+          duplicateLinksCollapsedCount += 1;
+          await this.repo.upsertDiscoveredPage(jobId, userId, {
+            url: current.url,
+            depth: current.depth,
+            isEntryPage: false,
+            httpStatus: artifact.httpStatus ?? 200,
+            errorCode: 'DUPLICATE_REDIRECT_TARGET',
+            status: 'SKIPPED',
+          });
+          routeInventory.push({
+            url: current.url,
+            normalizedUrl: current.normalizedUrl,
+            finalUrl: landedNormalized,
+            discoveredPageId: discovered.id,
+            depth: current.depth,
+            isEntryPage: false,
+            classification: 'SKIPPED',
+            status: 'SKIPPED',
+            httpStatus: artifact.httpStatus ?? 200,
+            pageTitle: artifact.evidence.pageTitle,
+            layoutType: null,
+            metaSummary: {},
+            screenshotCount: 0,
+            errorCode: 'DUPLICATE_REDIRECT_TARGET',
+            reason: `Canonical redirect target already inspected: ${landedNormalized}`,
+            discoveredFrom: current.discoveredFrom ?? null,
+          });
+          completedUnits += 1;
+          continue;
+        }
+
+        visitedFinalUrls.add(landedNormalized);
+        knownCanonicalUrls.add(landedNormalized);
+
+        const persistedEvidence = await this.repo.recordPageEvidenceAndScreenshots(jobId, userId, {
           ...artifact.evidence,
+          pageUrl: landedNormalized,
           discoveredPageId: discovered.id,
-          eventIdempotencyKey: `evidence:${attemptCount}:${visited.size}`,
+          eventIdempotencyKey: `evidence:${attemptCount}:${visitedRequestUrls.size}`,
         });
-        collectedEvidence.push(artifact.evidence);
+        collectedEvidence.push({ ...artifact.evidence, pageUrl: landedNormalized });
 
         await this.repo.upsertDiscoveredPage(jobId, userId, {
           url: current.url,
@@ -578,24 +795,243 @@ export class AnalysisJobProcessor {
           status: 'COMPLETED',
         });
 
+        const safeMetaSummary: Record<string, string> = {};
+        for (const [k, v] of Object.entries(artifact.evidence.metaTags ?? {})) {
+          if (typeof v === 'string') safeMetaSummary[k] = v;
+        }
+
+        routeInventory.push({
+          url: current.url,
+          normalizedUrl: current.normalizedUrl,
+          finalUrl: landedNormalized,
+          discoveredPageId: discovered.id,
+          depth: current.depth,
+          isEntryPage: current.isEntry,
+          classification: current.isEntry
+            ? 'ENTRY'
+            : current.inHeaderOrNav
+            ? 'NAVIGATION'
+            : 'CONTENT',
+          status: 'COMPLETED',
+          httpStatus: artifact.httpStatus ?? 200,
+          pageTitle: artifact.evidence.pageTitle,
+          layoutType: null,
+          metaSummary: safeMetaSummary,
+          screenshotCount: artifact.evidence.screenshots?.length ?? 0,
+          discoveredFrom: current.discoveredFrom ?? null,
+        });
+
         completedUnits += 1;
 
-        if (current.depth + 1 < crawlDepth && artifact.discoveredLinks) {
-          for (const link of artifact.discoveredLinks) {
-            if (!visited.has(link) && visited.size + pageQueue.length < ctx.maxPages) {
-              pageQueue.push({ url: link, depth: current.depth + 1, isEntry: false });
+        if (artifact.dynamicSignals?.hasClientSideRouting) {
+          aggregatedDynamicSignals.hasClientSideRouting = true;
+          aggregatedDynamicSignals.frameworkHint =
+            aggregatedDynamicSignals.frameworkHint ?? artifact.dynamicSignals.frameworkHint;
+          aggregatedDynamicSignals.interactiveNavButtonCount +=
+            artifact.dynamicSignals.interactiveNavButtonCount;
+          aggregatedDynamicSignals.hashRouteCount += artifact.dynamicSignals.hashRouteCount;
+        }
+
+        // Classify and queue relevant links while enforcing depth, page-count, and SSRF controls
+        const rawCandidates: ExtractedLinkCandidate[] =
+          artifact.linkCandidates ??
+          (artifact.discoveredLinks ?? []).map((href) => ({ href }));
+
+        if (rawCandidates.length > 0) {
+          const classifiedLinks = classifyAndFilterCandidateLinks({
+            sourceUrl: landedNormalized,
+            sourceDepth: current.depth,
+            rootNormalizedDomain: ctx.normalizedDomain,
+            candidates: rawCandidates,
+            alreadyKnownUrls: knownCanonicalUrls,
+            ssrfOptions,
+          });
+
+          duplicateLinksCollapsedCount += classifiedLinks.duplicateCollapsedCount;
+          externalLinksIgnoredCount += classifiedLinks.externalLinksCount;
+          securityBlockedCount += classifiedLinks.securityBlockedCount;
+
+          for (const skippedItem of classifiedLinks.skipped) {
+            if (skippedItem.normalizedUrl) {
+              knownCanonicalUrls.add(skippedItem.normalizedUrl);
+              if (persistedSkipCount < MAX_PERSISTED_SKIP_RECORDS) {
+                await this.repo.upsertDiscoveredPage(jobId, userId, {
+                  url: skippedItem.url,
+                  depth: skippedItem.depth,
+                  isEntryPage: false,
+                  errorCode: skippedItem.reason,
+                  status: 'SKIPPED',
+                });
+                persistedSkipCount += 1;
+              }
+            }
+            if (routeInventory.length < 100) {
+              routeInventory.push({
+                url: skippedItem.url,
+                normalizedUrl: skippedItem.normalizedUrl ?? skippedItem.url,
+                depth: skippedItem.depth,
+                isEntryPage: false,
+                classification: skippedItem.classification,
+                status: 'SKIPPED',
+                httpStatus: null,
+                pageTitle: null,
+                layoutType: null,
+                metaSummary: {},
+                screenshotCount: 0,
+                errorCode: skippedItem.reason,
+                reason: `Excluded route (${skippedItem.reason})`,
+                discoveredFrom: skippedItem.discoveredFrom,
+              });
+            }
+          }
+
+          if (classifiedLinks.accepted.length > 0) {
+            if (current.depth + 1 >= crawlDepth) {
+              limitsHit.add('MAX_DEPTH_REACHED');
+              for (const overDepth of classifiedLinks.accepted) {
+                knownCanonicalUrls.add(overDepth.normalizedUrl);
+                if (persistedSkipCount < MAX_PERSISTED_SKIP_RECORDS) {
+                  await this.repo.upsertDiscoveredPage(jobId, userId, {
+                    url: overDepth.url,
+                    depth: overDepth.depth,
+                    isEntryPage: false,
+                    errorCode: 'MAX_DEPTH_REACHED',
+                    status: 'SKIPPED',
+                  });
+                  persistedSkipCount += 1;
+                }
+                if (routeInventory.length < 100) {
+                  routeInventory.push({
+                    url: overDepth.url,
+                    normalizedUrl: overDepth.normalizedUrl,
+                    depth: overDepth.depth,
+                    isEntryPage: false,
+                    classification: 'SKIPPED',
+                    status: 'SKIPPED',
+                    httpStatus: null,
+                    pageTitle: overDepth.label || null,
+                    layoutType: null,
+                    metaSummary: {},
+                    screenshotCount: 0,
+                    errorCode: 'MAX_DEPTH_REACHED',
+                    reason: `Skipped because depth ${overDepth.depth} exceeds crawlDepth=${crawlDepth}`,
+                    discoveredFrom: overDepth.discoveredFrom,
+                  });
+                }
+              }
+            } else {
+              for (const nextCandidate of classifiedLinks.accepted) {
+                if (visitedRequestUrls.size + pageQueue.length < ctx.maxPages) {
+                  knownCanonicalUrls.add(nextCandidate.normalizedUrl);
+                  pageQueue.push({
+                    url: nextCandidate.url,
+                    normalizedUrl: nextCandidate.normalizedUrl,
+                    depth: nextCandidate.depth,
+                    isEntry: false,
+                    inHeaderOrNav: nextCandidate.inHeaderOrNav,
+                    discoveredFrom: nextCandidate.discoveredFrom,
+                  });
+                  await this.repo.upsertDiscoveredPage(jobId, userId, {
+                    url: nextCandidate.url,
+                    depth: nextCandidate.depth,
+                    isEntryPage: false,
+                    status: 'DISCOVERED',
+                  });
+                } else {
+                  limitsHit.add('MAX_PAGES_REACHED');
+                  knownCanonicalUrls.add(nextCandidate.normalizedUrl);
+                  if (persistedSkipCount < MAX_PERSISTED_SKIP_RECORDS) {
+                    await this.repo.upsertDiscoveredPage(jobId, userId, {
+                      url: nextCandidate.url,
+                      depth: nextCandidate.depth,
+                      isEntryPage: false,
+                      errorCode: 'MAX_PAGES_REACHED',
+                      status: 'SKIPPED',
+                    });
+                    persistedSkipCount += 1;
+                  }
+                  if (routeInventory.length < 100) {
+                    routeInventory.push({
+                      url: nextCandidate.url,
+                      normalizedUrl: nextCandidate.normalizedUrl,
+                      depth: nextCandidate.depth,
+                      isEntryPage: false,
+                      classification: 'SKIPPED',
+                      status: 'SKIPPED',
+                      httpStatus: null,
+                      pageTitle: nextCandidate.label || null,
+                      layoutType: null,
+                      metaSummary: {},
+                      screenshotCount: 0,
+                      errorCode: 'MAX_PAGES_REACHED',
+                      reason: `Skipped after reaching maxPages=${ctx.maxPages} cap`,
+                      discoveredFrom: nextCandidate.discoveredFrom,
+                    });
+                  }
+                }
+              }
             }
           }
         }
 
-        const expectedPages = Math.max(1, visited.size + pageQueue.length);
+        // Handle queue exhaustion if maxPages cap already reached while items remained
+        if (visitedRequestUrls.size >= ctx.maxPages && pageQueue.length > 0) {
+          limitsHit.add('MAX_PAGES_REACHED');
+          while (pageQueue.length > 0) {
+            const overflow = pageQueue.shift()!;
+            if (persistedSkipCount < MAX_PERSISTED_SKIP_RECORDS) {
+              await this.repo.upsertDiscoveredPage(jobId, userId, {
+                url: overflow.url,
+                depth: overflow.depth,
+                isEntryPage: false,
+                errorCode: 'MAX_PAGES_REACHED',
+                status: 'SKIPPED',
+              });
+              persistedSkipCount += 1;
+            }
+            if (routeInventory.length < 100) {
+              routeInventory.push({
+                url: overflow.url,
+                normalizedUrl: overflow.normalizedUrl,
+                depth: overflow.depth,
+                isEntryPage: false,
+                classification: 'SKIPPED',
+                status: 'SKIPPED',
+                httpStatus: null,
+                pageTitle: null,
+                layoutType: null,
+                metaSummary: {},
+                screenshotCount: 0,
+                errorCode: 'MAX_PAGES_REACHED',
+                reason: `Skipped after reaching maxPages=${ctx.maxPages} cap`,
+                discoveredFrom: overflow.discoveredFrom ?? null,
+              });
+            }
+          }
+        }
+
+        const expectedPages = Math.max(1, visitedRequestUrls.size + pageQueue.length);
         totalUnits = calculateTotalWorkUnits(expectedPages, viewports.length);
         await this.repo.updateWorkerProgress(jobId, workerId, {
           completedUnits,
           totalUnits,
-          stageLabel: `Extracted DOM & style evidence from ${visited.size}/${expectedPages} page(s)`,
+          stageLabel: `Extracted DOM & style evidence from ${visitedRequestUrls.size}/${expectedPages} page(s)`,
         });
+        void persistedEvidence;
       }
+
+      const discoveryReport = buildDiscoveryCoverageReport({
+        entryUrl: targetUrl,
+        crawlDepthLimit: crawlDepth,
+        maxPagesLimit: ctx.maxPages,
+        collectedEvidence,
+        routeInventory,
+        duplicateLinksCollapsedCount,
+        externalLinksIgnoredCount,
+        securityBlockedCount,
+        dynamicSignals: aggregatedDynamicSignals,
+        limitsHit,
+      });
 
       // Stage 3: AI Architecture Analysis
       throwIfAborted(abortController.signal);
@@ -608,7 +1044,11 @@ export class AnalysisJobProcessor {
 
       const blueprintSpec = await runWithStageTimeout(
         (stageSignal) =>
-          this.backend.synthesizeBlueprint({ ...ctx, signal: stageSignal }, collectedEvidence),
+          this.backend.synthesizeBlueprint(
+            { ...ctx, signal: stageSignal },
+            collectedEvidence,
+            discoveryReport
+          ),
         this.options.stageTimeoutMs ?? 45_000,
         'AI_TIMEOUT',
         abortController.signal

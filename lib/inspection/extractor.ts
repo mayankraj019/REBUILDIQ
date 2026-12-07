@@ -4,6 +4,7 @@ import type {
   SpacingMetric,
   TypographyToken,
 } from '@/lib/analysis/types';
+import type { DynamicNavigationSignals, ExtractedLinkCandidate } from './discovery';
 import {
   MAX_SAMPLE_TEXT_CHARS,
   sanitizeMetaTags,
@@ -22,6 +23,8 @@ export interface RawBrowserExtraction {
   spacing: SpacingMetric[];
   detectedComponents: string[];
   links: string[];
+  linkCandidates?: ExtractedLinkCandidate[];
+  dynamicSignals?: DynamicNavigationSignals;
   hasPasswordInput: boolean;
   hasCaptchaWidget: boolean;
   bodyTextSnippet: string;
@@ -29,6 +32,8 @@ export interface RawBrowserExtraction {
 
 export interface SanitizedBrowserExtraction extends RawBrowserExtraction {
   finalUrl: string;
+  linkCandidates: ExtractedLinkCandidate[];
+  dynamicSignals: DynamicNavigationSignals;
 }
 
 /**
@@ -241,15 +246,77 @@ export function browserEvaluateDomScript(limits: {
     }));
 
   const links: string[] = [];
-  const seenLinks = new Set<string>();
+  const linkCandidates: Array<{
+    href: string;
+    text?: string;
+    inHeaderOrNav?: boolean;
+    inFooter?: boolean;
+    rel?: string;
+  }> = [];
+  const seenHrefs = new Set<string>();
+  let hashRouteCount = 0;
+
   document.querySelectorAll('a[href]').forEach((a) => {
-    if (links.length >= 25) return;
-    const href = (a as HTMLAnchorElement).href;
-    if (href && !seenLinks.has(href)) {
-      seenLinks.add(href);
-      links.push(href);
+    const rawAttr = (a.getAttribute('href') || '').trim();
+    if (rawAttr.startsWith('#/') || rawAttr.startsWith('#!')) {
+      hashRouteCount += 1;
     }
+    if (linkCandidates.length >= 60) return;
+
+    const resolvedHref = (a as HTMLAnchorElement).href || rawAttr;
+    const candidateHref = resolvedHref || rawAttr;
+    if (!candidateHref || seenHrefs.has(candidateHref)) return;
+    seenHrefs.add(candidateHref);
+
+    const inHeaderOrNav = Boolean(
+      a.closest('header, nav, [role="navigation"], [role="banner"]')
+    );
+    const inFooter = Boolean(a.closest('footer, [role="contentinfo"]'));
+    const text = (a.textContent || a.getAttribute('aria-label') || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const rel = (a.getAttribute('rel') || '').slice(0, 40);
+
+    links.push(candidateHref);
+    linkCandidates.push({
+      href: candidateHref.slice(0, 2048),
+      text: text || undefined,
+      inHeaderOrNav,
+      inFooter,
+      rel: rel || undefined,
+    });
   });
+
+  const interactiveNavButtonCount = document.querySelectorAll(
+    'header button:not([disabled]), nav button:not([disabled]), [role="navigation"] [role="button"], [role="navigation"] [role="menuitem"]'
+  ).length;
+
+  let frameworkHint: string | null = null;
+  if (
+    document.getElementById('__next') ||
+    document.getElementById('__NEXT_DATA__') ||
+    document.querySelector('script[src*="_next/"]')
+  ) {
+    frameworkHint = 'Next.js';
+  } else if (document.getElementById('__nuxt')) {
+    frameworkHint = 'Nuxt';
+  } else if (document.querySelector('[ng-version]')) {
+    frameworkHint = 'Angular';
+  } else if (document.querySelector('[data-reactroot]')) {
+    frameworkHint = 'React SPA';
+  } else if (hashRouteCount > 0 || interactiveNavButtonCount > 0) {
+    frameworkHint = 'Client-Side Router';
+  }
+
+  const dynamicSignals = {
+    hasClientSideRouting: Boolean(
+      frameworkHint || hashRouteCount > 0 || interactiveNavButtonCount > 0
+    ),
+    frameworkHint,
+    interactiveNavButtonCount,
+    hashRouteCount,
+  };
 
   const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
   const hasCaptchaWidget = Boolean(
@@ -270,6 +337,8 @@ export function browserEvaluateDomScript(limits: {
     spacing,
     detectedComponents: Array.from(componentSet),
     links,
+    linkCandidates,
+    dynamicSignals,
     hasPasswordInput,
     hasCaptchaWidget,
     bodyTextSnippet,
@@ -280,6 +349,28 @@ export function sanitizeExtractedPageData(
   finalUrl: string,
   raw: RawBrowserExtraction
 ): SanitizedBrowserExtraction {
+  const candidateSource: Array<{
+    href: string;
+    text?: string;
+    inHeaderOrNav?: boolean;
+    inFooter?: boolean;
+    rel?: string;
+  }> = raw.linkCandidates ?? raw.links.map((href) => ({ href }));
+
+  const sanitizedCandidates: ExtractedLinkCandidate[] = candidateSource
+    .slice(0, 60)
+    .map((c) => ({
+      href: String(c.href || '')
+        .replace(/[\u0000-\u001F\u007F]/g, '')
+        .trim()
+        .slice(0, 2048),
+      text: c.text ? sanitizeUntrustedText(c.text, 80) : undefined,
+      inHeaderOrNav: Boolean(c.inHeaderOrNav),
+      inFooter: Boolean(c.inFooter),
+      rel: c.rel ? sanitizeUntrustedText(c.rel, 40) : undefined,
+    }))
+    .filter((c) => Boolean(c.href));
+
   return {
     finalUrl: sanitizePublicUrl(finalUrl),
     pageTitle: sanitizeUntrustedText(raw.pageTitle, 300) || sanitizePublicUrl(finalUrl),
@@ -313,6 +404,13 @@ export function sanitizeExtractedPageData(
     })),
     detectedComponents: raw.detectedComponents.map((c) => sanitizeUntrustedText(c, 50)),
     links: raw.links.map((l) => sanitizePublicUrl(l)).filter(Boolean),
+    linkCandidates: sanitizedCandidates,
+    dynamicSignals: raw.dynamicSignals ?? {
+      hasClientSideRouting: false,
+      frameworkHint: null,
+      interactiveNavButtonCount: 0,
+      hashRouteCount: 0,
+    },
     hasPasswordInput: raw.hasPasswordInput,
     hasCaptchaWidget: raw.hasCaptchaWidget,
     bodyTextSnippet: sanitizeUntrustedText(raw.bodyTextSnippet, 600),

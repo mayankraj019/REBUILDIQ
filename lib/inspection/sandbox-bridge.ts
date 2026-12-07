@@ -321,6 +321,8 @@ export async function runIsolatedChildBrowserInspection(
       httpStatus,
       evidence,
       discoveredLinks: Array.from(new Set(discoveredLinks)),
+      linkCandidates: sanitized.linkCandidates,
+      dynamicSignals: sanitized.dynamicSignals,
       blockedEgressAttempts: proxyStats.blockedAttempts,
       bytesDownloaded: proxyStats.bytesDownloaded,
       sandboxEnvKeys: childResult.sandboxEnvKeys ?? [],

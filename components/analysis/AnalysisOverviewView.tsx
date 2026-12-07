@@ -17,6 +17,8 @@ import {
   Type,
   Palette,
   LayoutGrid,
+  Globe,
+  AlertTriangle,
 } from 'lucide-react';
 import { AnalysisJobDetail, JobStatus } from '@/lib/analysis/types';
 import { Button } from '@/components/ui/Button';
@@ -27,6 +29,103 @@ import { Alert } from '@/components/ui/Alert';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { JobStatusBadge } from './JobStatusBadge';
+
+interface RouteDisplayRow {
+  key: string;
+  url: string;
+  depth: number;
+  status: string;
+  classification: string;
+  httpStatus: number | null;
+  pageTitle: string | null;
+  layoutType: string | null;
+  reason: string | null;
+  hasEvidence: boolean;
+  isEntryPage: boolean;
+}
+
+function buildRouteDisplayRows(job: AnalysisJobDetail): RouteDisplayRow[] {
+  const discoveredByNormalized = new Map(
+    (job.discoveredPages ?? []).map((dp) => [dp.normalizedUrl, dp])
+  );
+  const rows: RouteDisplayRow[] = [];
+  const seenUrls = new Set<string>();
+
+  if (job.discoveryCoverage?.routeInventory?.length) {
+    for (const item of job.discoveryCoverage.routeInventory) {
+      if (seenUrls.has(item.normalizedUrl)) continue;
+      seenUrls.add(item.normalizedUrl);
+      const dbRow = discoveredByNormalized.get(item.normalizedUrl);
+      rows.push({
+        key: dbRow?.id ?? `inv-${rows.length}-${item.normalizedUrl}`,
+        url: item.finalUrl || item.url,
+        depth: item.depth,
+        status: dbRow?.status ?? item.status,
+        classification: item.classification,
+        httpStatus: dbRow?.httpStatus ?? item.httpStatus,
+        pageTitle: dbRow?.pageTitle ?? item.pageTitle,
+        layoutType: dbRow?.layoutType ?? item.layoutType,
+        reason: item.reason ?? dbRow?.errorCode ?? item.errorCode ?? null,
+        hasEvidence:
+          dbRow?.hasEvidence ??
+          (item.screenshotCount > 0 || item.status === 'COMPLETED'),
+        isEntryPage: dbRow?.isEntryPage ?? item.isEntryPage,
+      });
+    }
+  }
+
+  for (const dp of job.discoveredPages ?? []) {
+    if (seenUrls.has(dp.normalizedUrl)) continue;
+    seenUrls.add(dp.normalizedUrl);
+    rows.push({
+      key: dp.id,
+      url: dp.url,
+      depth: dp.depth,
+      status: dp.status,
+      classification: dp.isEntryPage ? 'ENTRY' : dp.status,
+      httpStatus: dp.httpStatus,
+      pageTitle: dp.pageTitle,
+      layoutType: dp.layoutType,
+      reason: dp.reason ?? dp.errorCode ?? null,
+      hasEvidence: dp.hasEvidence,
+      isEntryPage: dp.isEntryPage,
+    });
+  }
+
+  return rows;
+}
+
+function renderRouteStatusBadge(status: string) {
+  switch (status) {
+    case 'COMPLETED':
+      return (
+        <span className="inline-flex items-center space-x-1 text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+          <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+          <span>COMPLETED</span>
+        </span>
+      );
+    case 'FAILED':
+      return (
+        <span className="inline-flex items-center space-x-1 text-[11px] font-mono px-2 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200">
+          <AlertCircle className="w-3 h-3" aria-hidden="true" />
+          <span>FAILED</span>
+        </span>
+      );
+    case 'SKIPPED':
+      return (
+        <span className="inline-flex items-center space-x-1 text-[11px] font-mono px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+          <Ban className="w-3 h-3" aria-hidden="true" />
+          <span>SKIPPED</span>
+        </span>
+      );
+    default:
+      return (
+        <span className="inline-flex items-center text-[11px] font-mono px-2 py-0.5 rounded bg-cream-100 text-navy-500 border border-cream-300">
+          {status}
+        </span>
+      );
+  }
+}
 
 export interface AnalysisOverviewViewProps {
   job: AnalysisJobDetail;
@@ -667,6 +766,251 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
               </div>
             )}
           </section>
+
+          {/* Discovered Routes & Coverage */}
+          {(job.discoveryCoverage || (job.discoveredPages && job.discoveredPages.length > 0)) && (
+            <section
+              aria-labelledby="route-coverage-heading"
+              className="bg-white rounded-lg border border-cream-300 p-5 sm:p-6 space-y-5"
+            >
+              {(() => {
+                const coverage = job.discoveryCoverage ?? null;
+                const routeRows = buildRouteDisplayRows(job);
+                const maxRowsToRender = 50;
+                const visibleRows = routeRows.slice(0, maxRowsToRender);
+
+                return (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2
+                            id="route-coverage-heading"
+                            className="text-base font-bold text-navy-500"
+                          >
+                            Discovered Routes &amp; Coverage
+                          </h2>
+                          <span className="text-[11px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200">
+                            Partial / Controlled Coverage
+                          </span>
+                        </div>
+                        <p className="text-xs text-navy-400 mt-1">
+                          Same-site route inventory governed by SSRF egress controls, depth bounds, and page limits.
+                        </p>
+                      </div>
+                      {coverage && (
+                        <div className="text-xs font-mono text-navy-400">
+                          {coverage.inspectedPagesCount} inspected &middot; depth &le; {coverage.crawlDepthLimit} &middot; cap {coverage.maxPagesLimit}
+                        </div>
+                      )}
+                    </div>
+
+                    {coverage && (
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                          <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                            <div className="text-[11px] text-navy-400">Inspected</div>
+                            <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                              {coverage.inspectedPagesCount}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                            <div className="text-[11px] text-navy-400">Failed</div>
+                            <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                              {coverage.failedPagesCount}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                            <div className="text-[11px] text-navy-400">Skipped</div>
+                            <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                              {coverage.skippedPagesCount}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                            <div className="text-[11px] text-navy-400">External Ignored</div>
+                            <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                              {coverage.externalLinksIgnoredCount}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                            <div className="text-[11px] text-navy-400">Duplicates Collapsed</div>
+                            <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                              {coverage.duplicateLinksCollapsedCount}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                            <div className="text-[11px] text-navy-400">Security Blocked</div>
+                            <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                              {coverage.securityBlockedCount}
+                            </div>
+                          </div>
+                        </div>
+
+                        {(coverage.limitations.length > 0 || coverage.dynamicNavigationDetected) && (
+                          <div className="rounded-md border border-amber-200 bg-amber-50/70 p-3.5 space-y-1.5">
+                            <div className="flex items-center space-x-2 text-xs font-semibold text-amber-900">
+                              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                              <span>
+                                Coverage Boundaries &amp; Limitations
+                                {coverage.limitsHit.length > 0
+                                  ? ` (Limits reached: ${coverage.limitsHit.join(', ')})`
+                                  : ''}
+                              </span>
+                            </div>
+                            <ul className="list-disc pl-5 text-xs text-amber-900/90 space-y-0.5">
+                              {coverage.dynamicNavigationDetected && (
+                                <li>
+                                  Client-side navigation signals detected
+                                  {coverage.frameworkHint ? ` (${coverage.frameworkHint})` : ''}; non-link state transitions were not synthetically clicked.
+                                </li>
+                              )}
+                              {coverage.limitations.map((item, idx) => (
+                                <li key={idx}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {(coverage.layoutSummary.commonLayouts.length > 0 ||
+                          coverage.layoutSummary.recurringComponents.length > 0) && (
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                            <div className="space-y-2">
+                              <h3 className="text-xs font-semibold uppercase tracking-wider text-navy-400">
+                                Common Page Layouts
+                              </h3>
+                              <div className="flex flex-wrap gap-2">
+                                {coverage.layoutSummary.commonLayouts.map((layout) => (
+                                  <span
+                                    key={layout.layoutType}
+                                    className="inline-flex items-center space-x-1.5 text-xs px-2.5 py-1 rounded-md border border-cream-300 bg-cream-50 text-navy-500"
+                                  >
+                                    <LayoutGrid className="w-3 h-3 text-coral-500" aria-hidden="true" />
+                                    <span className="font-medium">{layout.layoutType}</span>
+                                    <span className="font-mono text-[11px] text-navy-400">
+                                      &times;{layout.count}
+                                    </span>
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="space-y-2">
+                              <h3 className="text-xs font-semibold uppercase tracking-wider text-navy-400">
+                                Recurring Components
+                              </h3>
+                              <div className="flex flex-wrap gap-2">
+                                {coverage.layoutSummary.recurringComponents.map((comp) => (
+                                  <span
+                                    key={comp.component}
+                                    className="inline-flex items-center space-x-1.5 text-xs px-2.5 py-1 rounded-md border border-cream-300 bg-cream-50 text-navy-500"
+                                  >
+                                    <span className="font-mono font-medium">{comp.component}</span>
+                                    <span className="font-mono text-[11px] text-navy-400">
+                                      {comp.pageCount}/{comp.totalInspected} ({comp.frequencyPercent}%)
+                                    </span>
+                                    {comp.sharedShell && (
+                                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800">
+                                        Shared
+                                      </span>
+                                    )}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {visibleRows.length > 0 && (
+                      <div className="border border-cream-200 rounded-md overflow-hidden">
+                        <div className="max-h-96 overflow-x-auto overflow-y-auto">
+                          <table className="min-w-full divide-y divide-cream-200 text-xs">
+                            <thead className="bg-cream-50 text-navy-400 uppercase tracking-wider text-[11px]">
+                              <tr>
+                                <th scope="col" className="px-3 py-2 text-left font-semibold">
+                                  Route
+                                </th>
+                                <th scope="col" className="px-3 py-2 text-left font-semibold">
+                                  Depth
+                                </th>
+                                <th scope="col" className="px-3 py-2 text-left font-semibold">
+                                  Status
+                                </th>
+                                <th scope="col" className="px-3 py-2 text-left font-semibold">
+                                  HTTP
+                                </th>
+                                <th scope="col" className="px-3 py-2 text-left font-semibold">
+                                  Reason / Notes
+                                </th>
+                                <th scope="col" className="px-3 py-2 text-left font-semibold">
+                                  Evidence
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-cream-200 bg-white">
+                              {visibleRows.map((row) => (
+                                <tr key={row.key} className="hover:bg-cream-50/40">
+                                  <td className="px-3 py-2.5 max-w-xs">
+                                    <div className="flex items-center space-x-1.5 min-w-0">
+                                      <Globe
+                                        className="w-3.5 h-3.5 text-navy-300 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="font-mono text-navy-500 truncate">
+                                        {row.url}
+                                      </span>
+                                      {row.isEntryPage && (
+                                        <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-navy-100 text-navy-500 shrink-0">
+                                          Entry
+                                        </span>
+                                      )}
+                                    </div>
+                                    {(row.pageTitle || row.layoutType) && (
+                                      <div className="text-[11px] text-navy-400 mt-0.5 truncate pl-5">
+                                        {row.pageTitle ?? ''}
+                                        {row.pageTitle && row.layoutType ? ' · ' : ''}
+                                        {row.layoutType ?? ''}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2.5 font-mono text-navy-500 whitespace-nowrap">
+                                    d{row.depth}
+                                  </td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap">
+                                    {renderRouteStatusBadge(row.status)}
+                                  </td>
+                                  <td className="px-3 py-2.5 font-mono text-navy-400 whitespace-nowrap">
+                                    {row.httpStatus ?? '—'}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-navy-400 max-w-[200px] truncate">
+                                    {row.reason ?? '—'}
+                                  </td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap">
+                                    {row.hasEvidence ? (
+                                      <span className="text-[11px] font-medium text-emerald-700">
+                                        Linked
+                                      </span>
+                                    ) : (
+                                      <span className="text-[11px] text-navy-300">—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        {routeRows.length > maxRowsToRender && (
+                          <div className="px-3 py-2 bg-cream-50 border-t border-cream-200 text-[11px] text-navy-400">
+                            Showing first {maxRowsToRender} of {routeRows.length} discovered routes.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </section>
+          )}
 
           {/* Structured Execution Audit Log */}
           <section

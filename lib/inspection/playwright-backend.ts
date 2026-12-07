@@ -8,6 +8,10 @@ import { validatePublicTargetUrl } from '@/lib/jobs/ssrf';
 import type { StorageService } from '@/lib/supabase/storage';
 import { LocalStorageService } from '@/lib/storage';
 import { buildFencedAiEvidencePayload, sanitizeUntrustedText } from './sanitizer';
+import {
+  analyzeSiteLayoutAndComponents,
+  type DiscoveryCoverageSummary,
+} from './layout-analyzer';
 import { executePlaywrightInspection } from './sandbox-bridge';
 import type { PlaywrightInspectorOptions } from './playwright-inspector';
 
@@ -35,6 +39,15 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
       allowTestLoopbackPorts: this.options.allowTestLoopbackPorts,
       timeoutMs: Math.min(3000, ctx.pageTimeoutMs),
     });
+  }
+
+  getSsrfValidationOptions() {
+    return {
+      resolveDns: this.options.resolveDns,
+      dnsLookup: this.options.dnsLookup,
+      blockedInternalHosts: this.options.blockedInternalHosts,
+      allowTestLoopbackPorts: this.options.allowTestLoopbackPorts,
+    };
   }
 
   async inspectPage(
@@ -65,31 +78,58 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
       httpStatus: result.httpStatus,
       evidence: result.evidence,
       discoveredLinks: result.discoveredLinks,
+      linkCandidates: result.linkCandidates,
+      dynamicSignals: result.dynamicSignals,
+      blockedEgressAttempts: result.blockedEgressAttempts,
     };
   }
 
   async synthesizeBlueprint(
     ctx: ExecutionContext,
-    collectedEvidence: RecordPageEvidenceInput[]
+    collectedEvidence: RecordPageEvidenceInput[],
+    discoveryReport?: DiscoveryCoverageSummary
   ): Promise<SaveAnalysisAndBlueprintInput> {
     // Fence untrusted scraped data before constructing downstream synthesis prompts
     const fencedPayload = buildFencedAiEvidencePayload(collectedEvidence);
 
     const primaryEvidence = collectedEvidence[0];
-    const observedColors = Array.isArray(primaryEvidence?.computedColors)
-      ? (primaryEvidence.computedColors as Array<{ hex: string; usage: string }>)
-      : [];
-    const observedTypography = Array.isArray(primaryEvidence?.computedTypography)
-      ? (primaryEvidence.computedTypography as Array<{
-          role: string;
-          fontFamily: string;
-          fontSize: string;
-          fontWeight: string;
-        }>)
-      : [];
-    const observedComponents = Array.isArray(primaryEvidence?.detectedComponents)
-      ? (primaryEvidence.detectedComponents as string[])
-      : [];
+    const siteLayout = analyzeSiteLayoutAndComponents(collectedEvidence);
+
+    // Aggregate observed colors and typography across ALL accessible inspected pages
+    const mergedColorMap = new Map<string, { hex: string; usage: string }>();
+    const mergedTypoMap = new Map<
+      string,
+      { role: string; fontFamily: string; fontSize: string; fontWeight: string }
+    >();
+
+    for (const ev of collectedEvidence) {
+      const colors = Array.isArray(ev.computedColors)
+        ? (ev.computedColors as Array<{ hex: string; usage: string }>)
+        : [];
+      for (const c of colors) {
+        if (c.hex && !mergedColorMap.has(c.hex)) {
+          mergedColorMap.set(c.hex, c);
+        }
+      }
+
+      const typo = Array.isArray(ev.computedTypography)
+        ? (ev.computedTypography as Array<{
+            role: string;
+            fontFamily: string;
+            fontSize: string;
+            fontWeight: string;
+          }>)
+        : [];
+      for (const t of typo) {
+        if (t.role && !mergedTypoMap.has(t.role)) {
+          mergedTypoMap.set(t.role, t);
+        }
+      }
+    }
+
+    const observedColors = Array.from(mergedColorMap.values());
+    const observedTypography = Array.from(mergedTypoMap.values());
+    const observedComponents = siteLayout.recurringComponents.map((c) => c.component);
 
     const totalScreenshots = collectedEvidence.reduce(
       (sum, ev) => sum + (ev.screenshots?.length ?? 0),
@@ -105,7 +145,7 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
 
     const paletteColors =
       observedColors.length > 0
-        ? observedColors.slice(0, 6).map((c, idx) => ({
+        ? observedColors.slice(0, 8).map((c, idx) => ({
             name: `Observed Token ${idx + 1}`,
             hex: sanitizeUntrustedText(c.hex, 20),
             role: sanitizeUntrustedText(c.usage, 60),
@@ -123,11 +163,16 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
         : [{ token: 'body', font: 'system-ui', size: '16px', weight: '400' }];
 
     const componentNodes =
-      observedComponents.length > 0
-        ? observedComponents.map((name) => ({
-            name: sanitizeUntrustedText(name, 40),
-            purpose: `Component inferred from observed <${name.toLowerCase()}> landmark structure`,
-            observedSource: sanitizeUntrustedText(primaryEvidence?.pageTitle || ctx.normalizedDomain, 80),
+      siteLayout.recurringComponents.length > 0
+        ? siteLayout.recurringComponents.map((comp) => ({
+            name: sanitizeUntrustedText(comp.component, 40),
+            purpose: comp.sharedShell
+              ? `Shared layout shell component detected across ${comp.pageCount}/${comp.totalInspected} inspected page(s)`
+              : `Component observed on ${comp.pageCount}/${comp.totalInspected} inspected page(s)`,
+            observedSource: sanitizeUntrustedText(
+              primaryEvidence?.pageTitle || ctx.normalizedDomain,
+              80
+            ),
             props: ['className', 'children'],
           }))
         : [
@@ -139,7 +184,7 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
             },
           ];
 
-    const summary = `Observed ${collectedEvidence.length} public page(s) on ${ctx.normalizedDomain} (${totalScreenshots} screenshot captures across ${ctx.viewports.join(', ')}). Primary title: "${sanitizeUntrustedText(primaryEvidence?.pageTitle || ctx.normalizedDomain, 120)}".`;
+    const summary = `Observed ${collectedEvidence.length} public page(s) on ${ctx.normalizedDomain} (${totalScreenshots} screenshot captures across ${ctx.viewports.join(', ')}; partial controlled coverage). Primary title: "${sanitizeUntrustedText(primaryEvidence?.pageTitle || ctx.normalizedDomain, 120)}".`;
 
     return {
       provider: 'mock',
@@ -149,11 +194,19 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
       designTokenSummary: {
         palette: paletteColors.map((c) => c.hex),
         typographyCount: typographyTokens.length,
+        commonLayouts: siteLayout.commonLayouts,
+        recurringComponents: siteLayout.recurringComponents,
       },
-      evidenceCoverage: {
-        inspectedPages: collectedEvidence.length,
+      evidenceCoverage: discoveryReport ?? {
+        coverageMode: 'PARTIAL_CONTROLLED',
+        isExhaustive: false,
+        inspectedPagesCount: collectedEvidence.length,
         totalScreenshots,
         viewports: ctx.viewports,
+        layoutSummary: {
+          commonLayouts: siteLayout.commonLayouts,
+          recurringComponents: siteLayout.recurringComponents,
+        },
       },
       confidenceScore: 0.9,
       rawArtifactStorageKey,

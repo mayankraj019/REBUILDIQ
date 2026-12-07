@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { DiscoveryCoverageSummary } from '@/lib/inspection/layout-analyzer';
 
 export type JobStatus =
   | 'PENDING'
@@ -152,10 +153,28 @@ export interface AnalysisJobSummary {
   isPreviewFixture?: boolean;
 }
 
+export interface DiscoveredRouteView {
+  id: string;
+  url: string;
+  normalizedUrl: string;
+  depth: number;
+  status: string;
+  isEntryPage: boolean;
+  httpStatus: number | null;
+  errorCode: string | null;
+  hasEvidence: boolean;
+  evidenceId: string | null;
+  pageTitle: string | null;
+  layoutType: string | null;
+  reason: string | null;
+}
+
 export interface AnalysisJobDetail extends AnalysisJobSummary {
   evidence: ObservedEvidenceView[];
   blueprint: BlueprintArtifactView | null;
   auditLogs: AuditLogEntry[];
+  discoveredPages?: DiscoveredRouteView[];
+  discoveryCoverage?: DiscoveryCoverageSummary | null;
 }
 
 /**

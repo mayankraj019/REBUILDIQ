@@ -23,6 +23,7 @@ import {
   type SanitizedBrowserExtraction,
 } from './extractor';
 import { detectAccessRestrictionOrCaptcha, sanitizePublicUrl } from './sanitizer';
+import type { DynamicNavigationSignals, ExtractedLinkCandidate } from './discovery';
 import {
   buildHardenedChromiumArgs,
   buildIsolatedBrowserProcessEnv,
@@ -73,6 +74,8 @@ export interface PageInspectionOutput {
   httpStatus: number;
   evidence: RecordPageEvidenceInput;
   discoveredLinks: string[];
+  linkCandidates: ExtractedLinkCandidate[];
+  dynamicSignals: DynamicNavigationSignals;
   blockedEgressAttempts: BlockedEgressEvent[];
   bytesDownloaded: number;
 }
@@ -513,6 +516,8 @@ export class PlaywrightSiteInspector {
       return {
         httpStatus,
         discoveredLinks: Array.from(new Set(discoveredLinks)),
+        linkCandidates: sanitized.linkCandidates,
+        dynamicSignals: sanitized.dynamicSignals,
         blockedEgressAttempts: proxyStats.blockedAttempts,
         bytesDownloaded: proxyStats.bytesDownloaded,
         evidence: {

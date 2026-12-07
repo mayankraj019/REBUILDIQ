@@ -6,11 +6,13 @@ import {
   AnalysisJobDetail,
   AnalysisJobSummary,
   BlueprintArtifactView,
+  DiscoveredRouteView,
   JobStatus,
   ObservedEvidenceView,
   PromptPhaseItem,
   ViewportPreset,
 } from './types';
+import type { DiscoveryCoverageSummary } from '@/lib/inspection/layout-analyzer';
 import { UI_PREVIEW_FIXTURE } from './preview-fixture';
 import { isValidUuid } from '@/lib/auth/schemas';
 
@@ -202,25 +204,34 @@ export async function loadAnalysisDetailOrNotFound(
   const rawBlueprints = Array.isArray(job.blueprint_artifacts) ? job.blueprint_artifacts : [];
   const latestBlueprint = rawBlueprints[0];
 
-  const [normalizedPromptsRes, analysisResultRes, jobEventsRes] = await Promise.all([
-    latestBlueprint
-      ? supabase
-          .from('implementation_prompts')
-          .select('phase_number, target_tool, title, objective, prompt_markdown')
-          .eq('blueprint_id', latestBlueprint.id)
-          .order('phase_number', { ascending: true })
-      : Promise.resolve({ data: null, error: null }),
-    supabase
-      .from('analysis_results')
-      .select('architecture_summary')
-      .eq('job_id', jobId)
-      .maybeSingle(),
-    supabase
-      .from('job_events')
-      .select('id, event_type, to_status, message, created_at')
-      .eq('job_id', jobId)
-      .order('created_at', { ascending: true }),
-  ]);
+  const [normalizedPromptsRes, analysisResultRes, jobEventsRes, discoveredPagesRes] =
+    await Promise.all([
+      latestBlueprint
+        ? supabase
+            .from('implementation_prompts')
+            .select('phase_number, target_tool, title, objective, prompt_markdown')
+            .eq('blueprint_id', latestBlueprint.id)
+            .order('phase_number', { ascending: true })
+        : Promise.resolve({ data: null, error: null }),
+      supabase
+        .from('analysis_results')
+        .select('architecture_summary, evidence_coverage')
+        .eq('job_id', jobId)
+        .maybeSingle(),
+      supabase
+        .from('job_events')
+        .select('id, event_type, to_status, message, created_at')
+        .eq('job_id', jobId)
+        .order('created_at', { ascending: true }),
+      supabase
+        .from('discovered_pages')
+        .select(
+          'id, url, normalized_url, depth, status, is_entry_page, http_status, error_code, discovered_at'
+        )
+        .eq('job_id', jobId)
+        .order('depth', { ascending: true })
+        .order('discovered_at', { ascending: true }),
+    ]);
 
   let blueprint: BlueprintArtifactView | null = null;
 
@@ -314,6 +325,53 @@ export async function loadAnalysisDetailOrNotFound(
           timestamp: ev.created_at,
         }));
 
+  const parsedCoverage = parseJsonValue<DiscoveryCoverageSummary | null>(
+    analysisResultRes.data?.evidence_coverage,
+    null
+  );
+  const discoveryCoverage: DiscoveryCoverageSummary | null =
+    parsedCoverage &&
+    typeof parsedCoverage === 'object' &&
+    Array.isArray(parsedCoverage.routeInventory)
+      ? parsedCoverage
+      : null;
+
+  const inventoryByNormalized = new Map(
+    (discoveryCoverage?.routeInventory ?? []).map((entry) => [entry.normalizedUrl, entry])
+  );
+  const evidenceByDiscoveredId = new Map<string, (typeof rawEvidence)[number]>();
+  const evidenceByUrl = new Map<string, (typeof rawEvidence)[number]>();
+  for (const ev of rawEvidence) {
+    if (ev.discovered_page_id) {
+      evidenceByDiscoveredId.set(ev.discovered_page_id, ev);
+    }
+    evidenceByUrl.set(ev.page_url, ev);
+  }
+
+  const rawDiscoveredPages = Array.isArray(discoveredPagesRes.data)
+    ? discoveredPagesRes.data
+    : [];
+  const discoveredPages: DiscoveredRouteView[] = rawDiscoveredPages.map((dp) => {
+    const matchedEvidence =
+      evidenceByDiscoveredId.get(dp.id) ?? evidenceByUrl.get(dp.normalized_url) ?? null;
+    const inv = inventoryByNormalized.get(dp.normalized_url);
+    return {
+      id: dp.id,
+      url: dp.url,
+      normalizedUrl: dp.normalized_url,
+      depth: dp.depth,
+      status: dp.status,
+      isEntryPage: dp.is_entry_page,
+      httpStatus: dp.http_status,
+      errorCode: dp.error_code,
+      hasEvidence: matchedEvidence !== null,
+      evidenceId: matchedEvidence?.id ?? null,
+      pageTitle: matchedEvidence?.page_title ?? inv?.pageTitle ?? null,
+      layoutType: inv?.layoutType ?? null,
+      reason: inv?.reason ?? dp.error_code ?? null,
+    };
+  });
+
   return {
     id: job.id,
     targetUrl: job.target_url,
@@ -342,5 +400,7 @@ export async function loadAnalysisDetailOrNotFound(
     evidence,
     blueprint,
     auditLogs,
+    discoveredPages,
+    discoveryCoverage,
   };
 }

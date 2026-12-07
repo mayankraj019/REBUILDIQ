@@ -73,13 +73,34 @@ export function normalizeDomainFromUrl(urlString: string): string {
   return parsed.hostname.toLowerCase().replace(/^www\./, '');
 }
 
+const TRACKING_QUERY_PARAMS = new Set([
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'utm_id',
+  'fbclid',
+  'gclid',
+  'dclid',
+  'msclkid',
+  'mc_cid',
+  'mc_eid',
+  '_ga',
+  '_gl',
+  'ref_src',
+]);
+
 /**
  * Canonicalizes a discovered/inspected URL for idempotent deduplication within a crawl job.
- * Strips hash fragments, lowercases scheme/host, removes default ports, and normalizes trailing slashes.
+ * Strips hash fragments, userinfo, tracking params, lowercases scheme/host, removes default ports,
+ * sorts remaining query parameters deterministically, and normalizes trailing slashes.
  */
 export function normalizePageUrl(urlString: string): string {
   const parsed = new URL(urlString);
   parsed.hash = '';
+  parsed.username = '';
+  parsed.password = '';
   parsed.protocol = parsed.protocol.toLowerCase();
   parsed.hostname = parsed.hostname.toLowerCase();
   if (
@@ -90,6 +111,23 @@ export function normalizePageUrl(urlString: string): string {
   }
   if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
     parsed.pathname = parsed.pathname.slice(0, -1);
+  }
+  if (parsed.search) {
+    const entries: Array<[string, string]> = [];
+    parsed.searchParams.forEach((val, key) => {
+      const lowerKey = key.toLowerCase();
+      if (TRACKING_QUERY_PARAMS.has(lowerKey) || lowerKey.startsWith('utm_')) {
+        return;
+      }
+      entries.push([key, val]);
+    });
+    entries.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+    const cleanParams = new URLSearchParams();
+    for (const [k, v] of entries) {
+      cleanParams.append(k, v);
+    }
+    const qs = cleanParams.toString();
+    parsed.search = qs ? `?${qs}` : '';
   }
   return parsed.toString();
 }

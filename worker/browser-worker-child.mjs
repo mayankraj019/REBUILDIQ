@@ -213,15 +213,70 @@ function browserExtractDom(limits) {
     }));
 
   const links = [];
-  const seenLinks = new Set();
+  const linkCandidates = [];
+  const seenHrefs = new Set();
+  let hashRouteCount = 0;
+
   document.querySelectorAll('a[href]').forEach((a) => {
-    if (links.length >= 25) return;
-    const href = a.href;
-    if (href && !seenLinks.has(href)) {
-      seenLinks.add(href);
-      links.push(href);
+    const rawAttr = (a.getAttribute('href') || '').trim();
+    if (rawAttr.startsWith('#/') || rawAttr.startsWith('#!')) {
+      hashRouteCount += 1;
     }
+    if (linkCandidates.length >= 60) return;
+
+    const candidateHref = a.href || rawAttr;
+    if (!candidateHref || seenHrefs.has(candidateHref)) return;
+    seenHrefs.add(candidateHref);
+
+    const inHeaderOrNav = Boolean(
+      a.closest('header, nav, [role="navigation"], [role="banner"]')
+    );
+    const inFooter = Boolean(a.closest('footer, [role="contentinfo"]'));
+    const text = (a.textContent || a.getAttribute('aria-label') || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const rel = (a.getAttribute('rel') || '').slice(0, 40);
+
+    links.push(candidateHref);
+    linkCandidates.push({
+      href: candidateHref.slice(0, 2048),
+      text: text || undefined,
+      inHeaderOrNav,
+      inFooter,
+      rel: rel || undefined,
+    });
   });
+
+  const interactiveNavButtonCount = document.querySelectorAll(
+    'header button:not([disabled]), nav button:not([disabled]), [role="navigation"] [role="button"], [role="navigation"] [role="menuitem"]'
+  ).length;
+
+  let frameworkHint = null;
+  if (
+    document.getElementById('__next') ||
+    document.getElementById('__NEXT_DATA__') ||
+    document.querySelector('script[src*="_next/"]')
+  ) {
+    frameworkHint = 'Next.js';
+  } else if (document.getElementById('__nuxt')) {
+    frameworkHint = 'Nuxt';
+  } else if (document.querySelector('[ng-version]')) {
+    frameworkHint = 'Angular';
+  } else if (document.querySelector('[data-reactroot]')) {
+    frameworkHint = 'React SPA';
+  } else if (hashRouteCount > 0 || interactiveNavButtonCount > 0) {
+    frameworkHint = 'Client-Side Router';
+  }
+
+  const dynamicSignals = {
+    hasClientSideRouting: Boolean(
+      frameworkHint || hashRouteCount > 0 || interactiveNavButtonCount > 0
+    ),
+    frameworkHint,
+    interactiveNavButtonCount,
+    hashRouteCount,
+  };
 
   const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
   const hasCaptchaWidget = Boolean(
@@ -242,6 +297,8 @@ function browserExtractDom(limits) {
     spacing,
     detectedComponents: Array.from(componentSet),
     links,
+    linkCandidates,
+    dynamicSignals,
     hasPasswordInput,
     hasCaptchaWidget,
     bodyTextSnippet,
