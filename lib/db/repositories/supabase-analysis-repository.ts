@@ -12,16 +12,39 @@ import {
   sha256Hex,
   type DurableJobStatus,
 } from '@/lib/db/state-machine';
+import {
+  JobCancelledError,
+  StaleWorkerLeaseError,
+  computeRetryBackoffMs,
+  type ClassifiedFailure,
+  type FailureCategory,
+} from '@/lib/jobs/errors';
+import {
+  buildProgressSnapshot,
+  calculateTotalWorkUnits,
+  computeRealProgressPercent,
+  defaultStageLabelForStatus,
+} from '@/lib/jobs/progress';
+import type { UserQuotaUsage } from '@/lib/jobs/quotas';
 import type {
+  ClaimJobOptions,
   CreateAnalysisJobInput,
   DeletedJobStorageCleanup,
-  JobLifecycleRepository,
+  FailureResolutionResult,
+  HandleFailureOptions,
+  HeartbeatResult,
+  JobOrchestrationRepository,
+  JobStatusSnapshot,
   JobStatusTransitionOptions,
+  QueueDepthCounts,
   RecordExportInput,
   RecordPageEvidenceInput,
+  RecoverStaleJobsOptions,
+  RecoverStaleJobsSummary,
   RetentionPurgeSummary,
   SaveAnalysisAndBlueprintInput,
   UpsertDiscoveredPageInput,
+  WorkerProgressUpdate,
 } from '@/lib/db/types';
 
 type AnalysisJobRow = Database['public']['Tables']['analysis_jobs']['Row'];
@@ -59,7 +82,7 @@ function toJsonValue(value: unknown): Json {
  * Uses authenticated user-scoped clients for tenant operations and service-role clients
  * for background worker lease claiming, stale recovery, and retention sweeps.
  */
-export class SupabaseAnalysisRepository implements JobLifecycleRepository {
+export class SupabaseAnalysisRepository implements JobOrchestrationRepository {
   constructor(private readonly supabase: SupabaseClient<Database>) {}
 
   private async verifyJobOwnership(
@@ -108,8 +131,20 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
     const crawlDepth = input.crawlDepth ?? 1;
     const viewports = input.viewports ?? ['desktop', 'tablet', 'mobile'];
     const retentionDays = input.retentionDays ?? 90;
+    const timeoutMs = input.timeoutMs ?? 180_000;
+    const totalUnits = input.initialTotalUnits ?? calculateTotalWorkUnits(1, viewports.length);
+    const completedUnits =
+      input.initialCompletedUnits ?? (initialStatus === 'QUEUED' ? 1 : 0);
+    const progressPercent = computeRealProgressPercent(
+      completedUnits,
+      totalUnits,
+      initialStatus
+    );
+    const stageLabel = input.currentStageLabel ?? defaultStageLabelForStatus(initialStatus);
+    const now = new Date();
+    const nowIso = now.toISOString();
     const expiresAt = new Date(
-      Date.now() + retentionDays * 24 * 60 * 60 * 1000
+      now.getTime() + retentionDays * 24 * 60 * 60 * 1000
     ).toISOString();
 
     if (input.idempotencyKey) {
@@ -132,10 +167,17 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
         target_url: input.targetUrl,
         normalized_domain: normalizedDomain,
         status: initialStatus,
+        progress_percent: progressPercent,
+        progress_completed_units: completedUnits,
+        progress_total_units: totalUnits,
+        current_stage_label: stageLabel,
         crawl_depth: crawlDepth,
         viewports_config: toJsonValue(viewports),
         idempotency_key: input.idempotencyKey ?? null,
         max_attempts: input.maxAttempts ?? 3,
+        timeout_ms: timeoutMs,
+        queued_at: initialStatus === 'QUEUED' ? nowIso : null,
+        next_run_at: initialStatus === 'QUEUED' ? nowIso : null,
         expires_at: expiresAt,
       })
       .select('*')
@@ -188,6 +230,17 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
     });
 
     return { job: createdJob, deduplicated: false };
+  }
+
+  async findJobByIdempotencyKey(userId: string, idempotencyKey: string) {
+    if (!userId || !idempotencyKey) return null;
+    const { data } = await this.supabase
+      .from('analysis_jobs')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+    return data ?? null;
   }
 
   async listJobsForUser(userId: string) {
@@ -310,7 +363,22 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
     };
     if (options.progressPercent !== undefined) {
       patch.progress_percent = options.progressPercent;
+    } else if (toStatus === 'COMPLETED') {
+      patch.progress_percent = 100;
     }
+    if (options.progressCompletedUnits !== undefined) {
+      patch.progress_completed_units = options.progressCompletedUnits;
+    } else if (toStatus === 'COMPLETED') {
+      patch.progress_completed_units = Math.max(existing.progress_total_units ?? 1, 1);
+    }
+    if (options.progressTotalUnits !== undefined) {
+      patch.progress_total_units = options.progressTotalUnits;
+    }
+    patch.current_stage_label =
+      options.currentStageLabel !== undefined
+        ? options.currentStageLabel
+        : defaultStageLabelForStatus(toStatus);
+
     if (options.workerId !== undefined) {
       patch.worker_id = isTerminal ? null : options.workerId;
     } else if (isTerminal) {
@@ -318,10 +386,19 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
     }
     if (isTerminal) {
       patch.lease_expires_at = null;
+      patch.deadline_at = null;
+      patch.next_run_at = null;
       patch.completed_at = existing.completed_at ?? nowIso;
+    }
+    if (toStatus === 'QUEUED') {
+      patch.queued_at = existing.queued_at ?? nowIso;
+      patch.next_run_at = options.nextRunAt ? options.nextRunAt.toISOString() : nowIso;
     }
     if (isActive && !existing.started_at) {
       patch.started_at = nowIso;
+    }
+    if (options.errorCategory !== undefined) {
+      patch.error_category = options.errorCategory;
     }
     if (options.errorCode !== undefined) {
       patch.error_code = options.errorCode;
@@ -396,11 +473,16 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
       .from('analysis_jobs')
       .update({
         status: 'CANCELLED',
+        cancel_requested_at: existing.cancel_requested_at ?? nowIso,
         cancelled_at: nowIso,
         cancellation_reason: reason,
         completed_at: nowIso,
         worker_id: null,
         lease_expires_at: null,
+        deadline_at: null,
+        next_run_at: null,
+        error_category: 'CANCELLED',
+        current_stage_label: 'Cancelled by user',
       })
       .eq('id', jobId)
       .eq('user_id', userId)
@@ -437,27 +519,56 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
 
   async claimNextQueuedJob(
     workerId: string,
-    leaseDurationMs = 180_000
+    leaseDurationMs = 180_000,
+    options: ClaimJobOptions = {}
   ): Promise<AnalysisJobRow | null> {
+    const now = options.now ?? new Date();
+    const nowIso = now.toISOString();
+
     const { data: candidates, error } = await this.supabase
       .from('analysis_jobs')
       .select('*')
       .eq('status', 'QUEUED')
+      .is('worker_id', null)
+      .is('cancel_requested_at', null)
+      .or(`next_run_at.is.null,next_run_at.lte.${nowIso}`)
       .order('created_at', { ascending: true })
-      .limit(5);
+      .limit(20);
 
     if (error || !candidates || candidates.length === 0) {
       return null;
+    }
+
+    let runningCountByUser: Map<string, number> | null = null;
+    if (options.maxConcurrentPerUser !== undefined) {
+      const userIds = Array.from(new Set(candidates.map((c) => c.user_id)));
+      const { data: runningRows } = await this.supabase
+        .from('analysis_jobs')
+        .select('user_id')
+        .in('status', Array.from(ACTIVE_RUNNING_STATUSES))
+        .in('user_id', userIds);
+
+      runningCountByUser = new Map<string, number>();
+      for (const row of runningRows ?? []) {
+        runningCountByUser.set(row.user_id, (runningCountByUser.get(row.user_id) ?? 0) + 1);
+      }
     }
 
     for (const candidate of candidates) {
       if (candidate.attempt_count >= candidate.max_attempts) {
         continue;
       }
+      if (
+        options.maxConcurrentPerUser !== undefined &&
+        runningCountByUser &&
+        (runningCountByUser.get(candidate.user_id) ?? 0) >= options.maxConcurrentPerUser
+      ) {
+        continue;
+      }
 
-      const now = Date.now();
-      const nowIso = new Date(now).toISOString();
-      const leaseIso = new Date(now + leaseDurationMs).toISOString();
+      const nowMs = now.getTime();
+      const leaseIso = new Date(nowMs + leaseDurationMs).toISOString();
+      const deadlineIso = new Date(nowMs + (candidate.timeout_ms || 180_000)).toISOString();
 
       const { data: claimed, error: claimErr } = await this.supabase
         .from('analysis_jobs')
@@ -466,11 +577,17 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
           worker_id: workerId,
           heartbeat_at: nowIso,
           lease_expires_at: leaseIso,
+          deadline_at: deadlineIso,
+          next_run_at: null,
+          current_stage_label: defaultStageLabelForStatus('INSPECTING'),
           attempt_count: candidate.attempt_count + 1,
           started_at: candidate.started_at ?? nowIso,
         })
         .eq('id', candidate.id)
         .eq('status', 'QUEUED')
+        .is('worker_id', null)
+        .is('cancel_requested_at', null)
+        .eq('attempt_count', candidate.attempt_count)
         .select('*')
         .maybeSingle();
 
@@ -484,6 +601,12 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
           attempt_number: claimed.attempt_count,
           message: `Worker ${workerId} claimed job (attempt ${claimed.attempt_count}/${claimed.max_attempts})`,
         });
+        await this.recordAuditLogSafe({
+          job_id: claimed.id,
+          stage: 'INSPECTING',
+          level: 'INFO',
+          message: `Worker ${workerId} started attempt ${claimed.attempt_count}/${claimed.max_attempts}`,
+        });
         return claimed;
       }
     }
@@ -491,15 +614,437 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
     return null;
   }
 
-  async recoverStaleJobs(
-    now = new Date()
-  ): Promise<{ requeued: number; failed: number }> {
+  async heartbeatJob(
+    jobId: string,
+    workerId: string,
+    extendLeaseMs = 180_000
+  ): Promise<boolean> {
+    const now = new Date();
+    const { data, error } = await this.supabase
+      .from('analysis_jobs')
+      .update({
+        heartbeat_at: now.toISOString(),
+        lease_expires_at: new Date(now.getTime() + extendLeaseMs).toISOString(),
+      })
+      .eq('id', jobId)
+      .eq('worker_id', workerId)
+      .is('cancel_requested_at', null)
+      .in('status', Array.from(ACTIVE_RUNNING_STATUSES))
+      .select('id');
+
+    return !error && Array.isArray(data) && data.length > 0;
+  }
+
+  async checkWorkerLeaseAndCancellation(
+    jobId: string,
+    workerId: string
+  ): Promise<HeartbeatResult> {
+    const { data: row, error } = await this.supabase
+      .from('analysis_jobs')
+      .select('status, worker_id, cancel_requested_at')
+      .eq('id', jobId)
+      .maybeSingle();
+
+    if (error || !row) {
+      return { alive: false, cancelRequested: false, currentStatus: null };
+    }
+    if (row.status === 'CANCELLED' || row.cancel_requested_at !== null) {
+      return { alive: false, cancelRequested: true, currentStatus: row.status };
+    }
+    const alive =
+      row.worker_id === workerId &&
+      ACTIVE_RUNNING_STATUSES.has(row.status as DurableJobStatus);
+    return {
+      alive,
+      cancelRequested: false,
+      currentStatus: row.status,
+    };
+  }
+
+  async transitionWorkerStage(
+    jobId: string,
+    workerId: string,
+    toStatus: DurableJobStatus,
+    options: JobStatusTransitionOptions = {}
+  ): Promise<AnalysisJobRow> {
+    const { data: existing, error: fetchErr } = await this.supabase
+      .from('analysis_jobs')
+      .select('*')
+      .eq('id', jobId)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      throw new NotFoundError('Analysis job not found');
+    }
+    if (existing.status === 'CANCELLED' || existing.cancel_requested_at !== null) {
+      throw new JobCancelledError('Analysis job was cancelled');
+    }
+    if (existing.worker_id !== workerId) {
+      throw new StaleWorkerLeaseError(jobId, workerId);
+    }
+
+    assertValidJobTransition(existing.status, toStatus);
+
+    const totalUnits = options.progressTotalUnits ?? existing.progress_total_units;
+    const completedUnits =
+      options.progressCompletedUnits ?? existing.progress_completed_units;
+    const progressPercent =
+      options.progressPercent ??
+      computeRealProgressPercent(completedUnits, totalUnits, toStatus);
+
+    const { data, error } = await this.supabase
+      .from('analysis_jobs')
+      .update({
+        status: toStatus,
+        progress_completed_units: completedUnits,
+        progress_total_units: totalUnits,
+        progress_percent: progressPercent,
+        current_stage_label:
+          options.currentStageLabel ?? defaultStageLabelForStatus(toStatus),
+        heartbeat_at: new Date().toISOString(),
+      })
+      .eq('id', jobId)
+      .eq('worker_id', workerId)
+      .eq('status', existing.status)
+      .is('cancel_requested_at', null)
+      .select('*')
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to transition worker stage: ${error.message}`);
+    }
+    if (!data) {
+      throw new StaleWorkerLeaseError(jobId, workerId);
+    }
+
+    await this.recordJobEventSafe({
+      job_id: jobId,
+      event_type: 'STATUS_TRANSITION',
+      from_status: existing.status,
+      to_status: toStatus,
+      worker_id: workerId,
+      attempt_number: existing.attempt_count,
+      idempotency_key: options.eventIdempotencyKey ?? null,
+      message: options.message ?? `Stage ${existing.status} -> ${toStatus}`,
+      metadata: options.metadata ? toJsonValue(options.metadata) : null,
+    });
+
+    await this.recordAuditLogSafe({
+      job_id: jobId,
+      stage: toStatus,
+      level: 'INFO',
+      message: options.message ?? defaultStageLabelForStatus(toStatus),
+    });
+
+    return data;
+  }
+
+  async updateWorkerProgress(
+    jobId: string,
+    workerId: string,
+    update: WorkerProgressUpdate
+  ) {
+    const { data: existing, error: fetchErr } = await this.supabase
+      .from('analysis_jobs')
+      .select('id, status, worker_id, cancel_requested_at')
+      .eq('id', jobId)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      throw new NotFoundError('Analysis job not found');
+    }
+    if (existing.status === 'CANCELLED' || existing.cancel_requested_at !== null) {
+      throw new JobCancelledError('Analysis job was cancelled');
+    }
+    if (
+      existing.worker_id !== workerId ||
+      !ACTIVE_RUNNING_STATUSES.has(existing.status as DurableJobStatus)
+    ) {
+      throw new StaleWorkerLeaseError(jobId, workerId);
+    }
+
+    const totalUnits = Math.max(1, update.totalUnits);
+    const completedUnits = Math.max(0, Math.min(update.completedUnits, totalUnits));
+    const percent = computeRealProgressPercent(
+      completedUnits,
+      totalUnits,
+      update.status ?? existing.status
+    );
+
+    const { data, error } = await this.supabase
+      .from('analysis_jobs')
+      .update({
+        progress_completed_units: completedUnits,
+        progress_total_units: totalUnits,
+        progress_percent: percent,
+        current_stage_label: update.stageLabel ?? undefined,
+        heartbeat_at: new Date().toISOString(),
+      })
+      .eq('id', jobId)
+      .eq('worker_id', workerId)
+      .eq('status', existing.status)
+      .is('cancel_requested_at', null)
+      .select('*')
+      .maybeSingle();
+
+    if (error || !data) {
+      throw new StaleWorkerLeaseError(jobId, workerId);
+    }
+
+    if (update.message) {
+      await this.recordAuditLogSafe({
+        job_id: jobId,
+        stage: existing.status,
+        level: 'INFO',
+        message: update.message,
+      });
+    }
+
+    return data;
+  }
+
+  async recordFailureAndScheduleRetryOrFail(
+    jobId: string,
+    workerId: string | null,
+    failure: ClassifiedFailure,
+    options: HandleFailureOptions = {}
+  ): Promise<FailureResolutionResult> {
+    const now = options.now ?? new Date();
     const nowIso = now.toISOString();
+
+    const { data: existing, error: fetchErr } = await this.supabase
+      .from('analysis_jobs')
+      .select('*')
+      .eq('id', jobId)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      throw new NotFoundError('Analysis job not found');
+    }
+
+    if (existing.status === 'CANCELLED' || existing.cancel_requested_at !== null) {
+      if (existing.status !== 'CANCELLED') {
+        const { data: cancelled } = await this.supabase
+          .from('analysis_jobs')
+          .update({
+            status: 'CANCELLED',
+            cancelled_at: existing.cancelled_at ?? nowIso,
+            completed_at: existing.completed_at ?? nowIso,
+            worker_id: null,
+            lease_expires_at: null,
+            deadline_at: null,
+            next_run_at: null,
+            error_category: 'CANCELLED',
+          })
+          .eq('id', jobId)
+          .select('*')
+          .maybeSingle();
+        return { action: 'CANCELLED', job: cancelled ?? existing };
+      }
+      return { action: 'CANCELLED', job: existing };
+    }
+
+    if (workerId && existing.worker_id && existing.worker_id !== workerId) {
+      return { action: 'STALE_LEASE', job: existing };
+    }
+
+    const canRetry =
+      failure.retryable &&
+      existing.attempt_count < existing.max_attempts &&
+      ACTIVE_RUNNING_STATUSES.has(existing.status as DurableJobStatus);
+
+    if (canRetry) {
+      const retryDelayMs = computeRetryBackoffMs(existing.attempt_count, options);
+      const nextRunAt = new Date(now.getTime() + retryDelayMs);
+
+      const { data: updated, error } = await this.supabase
+        .from('analysis_jobs')
+        .update({
+          status: 'QUEUED',
+          worker_id: null,
+          lease_expires_at: null,
+          deadline_at: null,
+          next_run_at: nextRunAt.toISOString(),
+          error_category: failure.category,
+          error_code: failure.code,
+          error_message: failure.message,
+          last_error_at: nowIso,
+          current_stage_label: `Scheduled retry ${existing.attempt_count + 1}/${existing.max_attempts} in ${retryDelayMs}ms`,
+        })
+        .eq('id', jobId)
+        .eq('status', existing.status)
+        .select('*')
+        .maybeSingle();
+
+      if (error || !updated) {
+        return { action: 'STALE_LEASE', job: existing };
+      }
+
+      await this.recordJobEventSafe({
+        job_id: jobId,
+        event_type: 'STATUS_TRANSITION',
+        from_status: existing.status,
+        to_status: 'QUEUED',
+        worker_id: workerId,
+        attempt_number: existing.attempt_count,
+        message: `Transient failure (${failure.code}); scheduled retry in ${retryDelayMs}ms (attempt ${existing.attempt_count}/${existing.max_attempts})`,
+        metadata: toJsonValue({
+          errorCategory: failure.category,
+          errorCode: failure.code,
+          retryDelayMs,
+          nextRunAt: nextRunAt.toISOString(),
+        }),
+      });
+
+      await this.recordAuditLogSafe({
+        job_id: jobId,
+        stage: existing.status,
+        level: 'WARN',
+        message: `[${failure.category}:${failure.code}] ${failure.message} — retrying in ${retryDelayMs}ms`,
+      });
+
+      return { action: 'RETRIED', job: updated, retryDelayMs, nextRunAt };
+    }
+
+    assertValidJobTransition(existing.status, 'FAILED');
+
+    const { data: failedJob, error } = await this.supabase
+      .from('analysis_jobs')
+      .update({
+        status: 'FAILED',
+        worker_id: null,
+        lease_expires_at: null,
+        deadline_at: null,
+        next_run_at: null,
+        error_category: failure.category,
+        error_code: failure.code,
+        error_message: failure.message,
+        last_error_at: nowIso,
+        completed_at: nowIso,
+        duration_ms: options.durationMs ?? existing.duration_ms,
+        current_stage_label: `Failed (${failure.category}: ${failure.code})`,
+      })
+      .eq('id', jobId)
+      .eq('status', existing.status)
+      .select('*')
+      .single();
+
+    const finalJob = assertSupabaseData(failedJob, error, 'Failed to mark job FAILED');
+
+    await this.recordJobEventSafe({
+      job_id: jobId,
+      event_type: 'JOB_FAILED',
+      from_status: existing.status,
+      to_status: 'FAILED',
+      worker_id: workerId,
+      attempt_number: existing.attempt_count,
+      message: `[${failure.category}:${failure.code}] ${failure.message}`,
+      metadata: toJsonValue({
+        errorCategory: failure.category,
+        errorCode: failure.code,
+        retryable: failure.retryable,
+        attemptCount: existing.attempt_count,
+        maxAttempts: existing.max_attempts,
+      }),
+    });
+
+    await this.recordAuditLogSafe({
+      job_id: jobId,
+      stage: 'FAILED',
+      level: 'ERROR',
+      message: `[${failure.category}:${failure.code}] ${failure.message}`,
+    });
+
+    return { action: 'FAILED', job: finalJob };
+  }
+
+  async releaseWorkerLease(
+    jobId: string,
+    workerId: string,
+    reason = 'Worker graceful shutdown released job back to queue'
+  ): Promise<boolean> {
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    const { data: existing } = await this.supabase
+      .from('analysis_jobs')
+      .select('*')
+      .eq('id', jobId)
+      .maybeSingle();
+
+    if (
+      !existing ||
+      existing.worker_id !== workerId ||
+      !ACTIVE_RUNNING_STATUSES.has(existing.status as DurableJobStatus)
+    ) {
+      return false;
+    }
+
+    if (existing.cancel_requested_at !== null) {
+      await this.supabase
+        .from('analysis_jobs')
+        .update({
+          status: 'CANCELLED',
+          cancelled_at: existing.cancelled_at ?? nowIso,
+          completed_at: existing.completed_at ?? nowIso,
+          worker_id: null,
+          lease_expires_at: null,
+          deadline_at: null,
+          next_run_at: null,
+          error_category: 'CANCELLED',
+        })
+        .eq('id', jobId);
+      return true;
+    }
+
+    const { data: released } = await this.supabase
+      .from('analysis_jobs')
+      .update({
+        status: 'QUEUED',
+        worker_id: null,
+        lease_expires_at: null,
+        deadline_at: null,
+        next_run_at: nowIso,
+        attempt_count: Math.max(0, existing.attempt_count - 1),
+        current_stage_label: 'Returned to queue on graceful worker shutdown',
+      })
+      .eq('id', jobId)
+      .eq('worker_id', workerId)
+      .select('id')
+      .maybeSingle();
+
+    if (released) {
+      await this.recordJobEventSafe({
+        job_id: jobId,
+        event_type: 'STALE_RECOVERED',
+        from_status: existing.status,
+        to_status: 'QUEUED',
+        worker_id: workerId,
+        attempt_number: existing.attempt_count,
+        message: reason,
+      });
+      return true;
+    }
+
+    return false;
+  }
+
+  async recoverStaleJobs(
+    nowOrOptions: Date | RecoverStaleJobsOptions = new Date()
+  ): Promise<RecoverStaleJobsSummary> {
+    const now =
+      nowOrOptions instanceof Date ? nowOrOptions : nowOrOptions.now ?? new Date();
+    const baseDelayMs =
+      nowOrOptions instanceof Date ? 0 : nowOrOptions.baseDelayMs ?? 0;
+    const maxDelayMs =
+      nowOrOptions instanceof Date ? 0 : nowOrOptions.maxDelayMs ?? 60_000;
+    const nowIso = now.toISOString();
+
     const { data: staleJobs, error } = await this.supabase
       .from('analysis_jobs')
       .select('*')
       .in('status', Array.from(ACTIVE_RUNNING_STATUSES))
-      .lt('lease_expires_at', nowIso);
+      .or(`lease_expires_at.lt.${nowIso},deadline_at.lt.${nowIso}`);
 
     if (error || !staleJobs) {
       return { requeued: 0, failed: 0 };
@@ -509,13 +1054,53 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
     let failed = 0;
 
     for (const job of staleJobs) {
+      if (job.cancel_requested_at !== null) {
+        await this.supabase
+          .from('analysis_jobs')
+          .update({
+            status: 'CANCELLED',
+            cancelled_at: job.cancelled_at ?? nowIso,
+            completed_at: job.completed_at ?? nowIso,
+            worker_id: null,
+            lease_expires_at: null,
+            deadline_at: null,
+            next_run_at: null,
+            error_category: 'CANCELLED',
+          })
+          .eq('id', job.id)
+          .eq('status', job.status);
+        continue;
+      }
+
+      const isDeadlineTimeout = Boolean(
+        job.deadline_at && new Date(job.deadline_at).getTime() < now.getTime()
+      );
+      const failureCode = isDeadlineTimeout ? 'JOB_TIMEOUT' : 'WORKER_CRASH_MAX_RETRIES';
+      const failureCategory: FailureCategory = isDeadlineTimeout ? 'TIMEOUT' : 'TRANSIENT';
+
       if (job.attempt_count < job.max_attempts) {
+        const delayMs =
+          baseDelayMs > 0
+            ? computeRetryBackoffMs(job.attempt_count, {
+                baseDelayMs,
+                maxDelayMs,
+                jitterRatio: 0,
+              })
+            : 0;
+        const nextRunIso = new Date(now.getTime() + delayMs).toISOString();
+
         const { data: updated } = await this.supabase
           .from('analysis_jobs')
           .update({
             status: 'QUEUED',
             worker_id: null,
             lease_expires_at: null,
+            deadline_at: null,
+            next_run_at: nextRunIso,
+            error_category: failureCategory,
+            error_code: isDeadlineTimeout ? 'JOB_TIMEOUT' : 'WORKER_LEASE_EXPIRED',
+            last_error_at: nowIso,
+            current_stage_label: `Recovered from interruption; queued for attempt ${job.attempt_count + 1}/${job.max_attempts}`,
           })
           .eq('id', job.id)
           .eq('status', job.status)
@@ -531,7 +1116,9 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
             to_status: 'QUEUED',
             worker_id: job.worker_id,
             attempt_number: job.attempt_count,
-            message: `Recovered stale job after lease expiry (attempt ${job.attempt_count}/${job.max_attempts})`,
+            message: `Recovered stale job after ${
+              isDeadlineTimeout ? 'deadline timeout' : 'lease expiry'
+            } (attempt ${job.attempt_count}/${job.max_attempts})`,
           });
         }
       } else {
@@ -541,10 +1128,15 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
             status: 'FAILED',
             worker_id: null,
             lease_expires_at: null,
+            deadline_at: null,
+            next_run_at: null,
             completed_at: nowIso,
-            error_code: 'WORKER_CRASH_MAX_RETRIES',
-            error_message:
-              'Analysis halted after exhausting worker retry budget.',
+            last_error_at: nowIso,
+            error_category: failureCategory,
+            error_code: failureCode,
+            error_message: isDeadlineTimeout
+              ? 'Job exceeded maximum execution deadline across all allowed attempts.'
+              : 'Analysis halted after exhausting worker retry budget.',
           })
           .eq('id', job.id)
           .eq('status', job.status)
@@ -560,7 +1152,7 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
             to_status: 'FAILED',
             worker_id: job.worker_id,
             attempt_number: job.attempt_count,
-            message: 'Marked job FAILED after exhausting maximum recovery attempts',
+            message: `Marked job FAILED after exhausting maximum recovery attempts (${failureCode})`,
           });
         }
       }
@@ -1044,6 +1636,301 @@ export class SupabaseAnalysisRepository implements JobLifecycleRepository {
       expiredExportsDeleted: expiredExportIds.length,
       expiredJobsDeleted: expiredJobIds.length,
       storageKeysToRemove: Array.from(keys),
+    };
+  }
+
+  async completeJobIdempotently(
+    jobId: string,
+    userId: string,
+    workerId: string,
+    input: SaveAnalysisAndBlueprintInput & { durationMs?: number }
+  ) {
+    const existingJob = await this.verifyJobOwnership(jobId, userId);
+
+    if (existingJob.status === 'COMPLETED') {
+      const version = input.blueprintVersion ?? '1.0.0';
+      const [arRes, bpRes] = await Promise.all([
+        this.supabase
+          .from('analysis_results')
+          .select('*')
+          .eq('job_id', jobId)
+          .maybeSingle(),
+        this.supabase
+          .from('blueprint_artifacts')
+          .select('*')
+          .eq('job_id', jobId)
+          .eq('version', version)
+          .maybeSingle(),
+      ]);
+      return {
+        analysisResult: arRes.data ?? null,
+        blueprint: bpRes.data ?? null,
+        job: existingJob,
+        deduplicated: true,
+      };
+    }
+
+    if (existingJob.status === 'CANCELLED' || existingJob.cancel_requested_at !== null) {
+      throw new JobCancelledError('Cannot complete a cancelled analysis job');
+    }
+
+    if (existingJob.worker_id && existingJob.worker_id !== workerId) {
+      throw new StaleWorkerLeaseError(jobId, workerId);
+    }
+
+    assertValidJobTransition(existingJob.status, 'COMPLETED');
+
+    const { analysisResult, blueprint } = await this.saveAnalysisResultsAndBlueprint(
+      jobId,
+      userId,
+      { ...input, markCompleted: false }
+    );
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const finalTotalUnits = Math.max(existingJob.progress_total_units ?? 1, 1);
+    const durationMs =
+      input.durationMs ??
+      (existingJob.started_at
+        ? Math.max(0, now.getTime() - new Date(existingJob.started_at).getTime())
+        : null);
+
+    const { data: completedJob, error } = await this.supabase
+      .from('analysis_jobs')
+      .update({
+        status: 'COMPLETED',
+        progress_percent: 100,
+        progress_completed_units: finalTotalUnits,
+        progress_total_units: finalTotalUnits,
+        current_stage_label: defaultStageLabelForStatus('COMPLETED'),
+        completed_at: nowIso,
+        duration_ms: durationMs,
+        worker_id: null,
+        lease_expires_at: null,
+        deadline_at: null,
+        next_run_at: null,
+      })
+      .eq('id', jobId)
+      .eq('user_id', userId)
+      .eq('status', existingJob.status)
+      .is('cancel_requested_at', null)
+      .select('*')
+      .maybeSingle();
+
+    if (error || !completedJob) {
+      throw new StaleWorkerLeaseError(jobId, workerId);
+    }
+
+    await this.recordJobEventSafe({
+      job_id: jobId,
+      event_type: 'BLUEPRINT_GENERATED',
+      from_status: existingJob.status,
+      to_status: 'COMPLETED',
+      worker_id: workerId,
+      attempt_number: existingJob.attempt_count,
+      idempotency_key: `job-completed:${jobId}:${input.blueprintVersion ?? '1.0.0'}`,
+      message: 'Analysis, blueprint, and implementation prompts completed',
+    });
+
+    await this.recordAuditLogSafe({
+      job_id: jobId,
+      stage: 'COMPLETED',
+      level: 'INFO',
+      message: 'Completed analysis and persisted blueprint artifacts',
+    });
+
+    return {
+      analysisResult,
+      blueprint,
+      job: completedJob,
+      deduplicated: false,
+    };
+  }
+
+  async getUserQuotaUsage(userId: string, now = new Date()): Promise<UserQuotaUsage> {
+    const dayAgoIso = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const activeStatuses = [
+      'PENDING',
+      'VALIDATING',
+      'QUEUED',
+      'INSPECTING',
+      'EXTRACTING_EVIDENCE',
+      'ANALYZING_AI',
+      'GENERATING_BLUEPRINT',
+    ];
+
+    const [activeRes, runningRes, dailyRes] = await Promise.all([
+      this.supabase
+        .from('analysis_jobs')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .in('status', activeStatuses),
+      this.supabase
+        .from('analysis_jobs')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .in('status', Array.from(ACTIVE_RUNNING_STATUSES)),
+      this.supabase
+        .from('analysis_jobs')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .gte('created_at', dayAgoIso),
+    ]);
+
+    return {
+      activeJobs: activeRes.count ?? 0,
+      runningJobs: runningRes.count ?? 0,
+      dailyJobs: dailyRes.count ?? 0,
+    };
+  }
+
+  async getJobStatusSnapshot(
+    jobId: string,
+    userId: string,
+    afterTimestamp?: string | null
+  ): Promise<JobStatusSnapshot> {
+    const job = await this.verifyJobOwnership(jobId, userId);
+
+    const eventsQuery = this.supabase
+      .from('job_events')
+      .select('*')
+      .eq('job_id', jobId)
+      .order('created_at', { ascending: true })
+      .limit(50);
+
+    const filteredEventsQuery = afterTimestamp
+      ? eventsQuery.gt('created_at', afterTimestamp)
+      : eventsQuery;
+
+    const [pagesRes, evidenceRes, arRes, bpRes, eventsRes, logsRes] = await Promise.all([
+      this.supabase.from('discovered_pages').select('status').eq('job_id', jobId),
+      this.supabase
+        .from('page_evidence')
+        .select('id, visual_screenshots(id)')
+        .eq('job_id', jobId),
+      this.supabase.from('analysis_results').select('id').eq('job_id', jobId).maybeSingle(),
+      this.supabase.from('blueprint_artifacts').select('id').eq('job_id', jobId),
+      filteredEventsQuery,
+      this.supabase
+        .from('job_audit_logs')
+        .select('*')
+        .eq('job_id', jobId)
+        .order('timestamp', { ascending: true })
+        .limit(50),
+    ]);
+
+    const pages = pagesRes.data ?? [];
+    const evList = evidenceRes.data ?? [];
+    const viewportsArr = Array.isArray(job.viewports_config) ? job.viewports_config : ['desktop'];
+    const screenshotsCaptured = evList.reduce((sum, ev) => {
+      const shots = Array.isArray((ev as any).visual_screenshots)
+        ? (ev as any).visual_screenshots
+        : [];
+      return sum + shots.length;
+    }, 0);
+
+    const progress = buildProgressSnapshot({
+      status: job.status,
+      completedUnits: job.progress_completed_units ?? 0,
+      totalUnits: job.progress_total_units ?? 0,
+      currentStageLabel: job.current_stage_label ?? null,
+      workBreakdown: {
+        pagesDiscovered: Math.max(1, pages.length),
+        pagesCompleted: pages.filter((p) => p.status === 'COMPLETED').length,
+        pagesFailed: pages.filter((p) => p.status === 'FAILED').length,
+        screenshotsCaptured,
+        viewportsTarget: Math.max(1, viewportsArr.length),
+        aiAnalyzed: Boolean(arRes.data),
+        blueprintGenerated: (bpRes.data ?? []).length > 0,
+      },
+    });
+
+    return {
+      job: {
+        id: job.id,
+        targetUrl: job.target_url,
+        normalizedDomain: job.normalized_domain,
+        status: job.status as DurableJobStatus,
+        attemptCount: job.attempt_count,
+        maxAttempts: job.max_attempts,
+        workerId: job.worker_id,
+        nextRunAt: job.next_run_at ?? null,
+        timeoutMs: job.timeout_ms ?? 180_000,
+        deadlineAt: job.deadline_at ?? null,
+        errorCategory: (job.error_category as any) ?? null,
+        errorCode: job.error_code,
+        errorMessage: job.error_message,
+        durationMs: job.duration_ms,
+        createdAt: job.created_at,
+        queuedAt: job.queued_at ?? null,
+        startedAt: job.started_at,
+        completedAt: job.completed_at,
+        cancelledAt: job.cancelled_at,
+        cancelRequestedAt: job.cancel_requested_at ?? null,
+        cancellationReason: job.cancellation_reason,
+        updatedAt: job.updated_at,
+      },
+      progress,
+      recentEvents: (eventsRes.data ?? []).map((ev) => ({
+        id: ev.id,
+        eventType: ev.event_type,
+        fromStatus: ev.from_status,
+        toStatus: ev.to_status,
+        attemptNumber: ev.attempt_number,
+        message: ev.message,
+        metadata: ev.metadata,
+        createdAt: ev.created_at,
+      })),
+      auditLogs: (logsRes.data ?? []).map((l) => ({
+        id: l.id,
+        stage: l.stage,
+        level: l.level,
+        message: l.message,
+        timestamp: l.timestamp,
+      })),
+    };
+  }
+
+  async getOrchestrationQueueCounts(userId?: string): Promise<QueueDepthCounts> {
+    const nowIso = new Date().toISOString();
+    const countFor = async (statusFilter: string | string[], extra?: (q: any) => any) => {
+      let query = this.supabase.from('analysis_jobs').select('id', { count: 'exact', head: true });
+      if (userId) {
+        query = query.eq('user_id', userId);
+      }
+      if (Array.isArray(statusFilter)) {
+        query = query.in('status', statusFilter);
+      } else {
+        query = query.eq('status', statusFilter);
+      }
+      if (extra) {
+        query = extra(query);
+      }
+      const res = await query;
+      return res.count ?? 0;
+    };
+
+    const [pending, validating, queuedReady, queuedDelayed, running, completed, failed, cancelled] =
+      await Promise.all([
+        countFor('PENDING'),
+        countFor('VALIDATING'),
+        countFor('QUEUED', (q) => q.or(`next_run_at.is.null,next_run_at.lte.${nowIso}`)),
+        countFor('QUEUED', (q) => q.gt('next_run_at', nowIso)),
+        countFor(Array.from(ACTIVE_RUNNING_STATUSES)),
+        countFor('COMPLETED'),
+        countFor('FAILED'),
+        countFor('CANCELLED'),
+      ]);
+
+    return {
+      pending,
+      validating,
+      queuedReady,
+      queuedDelayed,
+      running,
+      completed,
+      failed,
+      cancelled,
     };
   }
 }

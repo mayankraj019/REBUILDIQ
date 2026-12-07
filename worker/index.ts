@@ -1,13 +1,26 @@
 /**
  * RebuildIQ Decoupled Browser & AI Worker
- * 
+ *
  * Runs as a standalone background process or container independently from the Next.js web application.
- * Shares domain models, Prisma persistence, and logging from lib/ without code duplication.
+ * Claims durable queued analysis jobs from Supabase Postgres / Prisma, executes multi-stage inspection
+ * under lease & timeout controls, recovers stale crashed jobs, and drains gracefully on termination.
  */
 
 import { prisma } from '../lib/db/prisma';
+import { PrismaAnalysisRepository } from '../lib/db/repositories/prisma-analysis-repository';
+import { SupabaseAnalysisRepository } from '../lib/db/repositories/supabase-analysis-repository';
+import type { JobOrchestrationRepository } from '../lib/db/types';
+import { createSupabaseAdminClient, hasSupabaseAdminConfig } from '../lib/supabase/admin';
 import { logger } from '../lib/logger';
 import { getServerEnv } from '../lib/config/env';
+import {
+  AnalysisJobProcessor,
+  DefaultAnalysisBackend,
+  DurableDatabaseJobQueue,
+  WorkerRunner,
+  getQuotaPolicyFromEnv,
+  getResourceLimitsFromEnv,
+} from '../lib/jobs';
 
 const log = logger.forContext('Worker');
 
@@ -16,70 +29,129 @@ export interface WorkerStatus {
   activeJobs: number;
   pid: number;
   concurrency: number;
+  workerId: string;
 }
 
-let isShuttingDown = false;
-let activeJobCount = 0;
+let activeRunner: WorkerRunner | null = null;
 
-export async function startWorker(): Promise<void> {
+async function resolveWorkerRepository(): Promise<{
+  repo: JobOrchestrationRepository;
+  backendMode: 'supabase-admin' | 'prisma';
+}> {
+  if (hasSupabaseAdminConfig()) {
+    const adminClient = createSupabaseAdminClient();
+    const { error } = await adminClient.from('analysis_jobs').select('id').limit(1);
+    if (error) {
+      throw new Error(`Supabase worker probe failed: ${error.message}`);
+    }
+    return {
+      repo: new SupabaseAnalysisRepository(adminClient),
+      backendMode: 'supabase-admin',
+    };
+  }
+
+  await prisma.$queryRaw`SELECT 1`;
+  return {
+    repo: new PrismaAnalysisRepository(prisma),
+    backendMode: 'prisma',
+  };
+}
+
+export function getWorkerStatus(): WorkerStatus {
   const env = getServerEnv();
+  return {
+    isRunning: activeRunner?.isRunning ?? false,
+    activeJobs: activeRunner?.activeJobCount ?? 0,
+    pid: process.pid,
+    concurrency: env.MAX_CONCURRENT_BROWSER_JOBS,
+    workerId: activeRunner?.workerId ?? 'uninitialized',
+  };
+}
 
-  log.info('Initializing RebuildIQ Browser & AI Worker...', {
+export async function startWorker(): Promise<WorkerRunner> {
+  const env = getServerEnv();
+  const quotaPolicy = getQuotaPolicyFromEnv();
+  const limits = getResourceLimitsFromEnv();
+
+  log.info('Initializing RebuildIQ Background Job Worker...', {
     nodeEnv: env.NODE_ENV,
     concurrency: env.MAX_CONCURRENT_BROWSER_JOBS,
+    maxConcurrentPerUser: quotaPolicy.maxConcurrentRunning,
     ssrfFirewallEnabled: env.ENABLE_SSRF_FIREWALL,
     aiProvider: env.AI_PROVIDER,
   });
 
-  // Verify database connectivity
+  let repo: JobOrchestrationRepository;
+  let backendMode: 'supabase-admin' | 'prisma';
   try {
-    await prisma.$queryRaw`SELECT 1`;
-    log.info('Worker database connection established successfully.');
+    const resolved = await resolveWorkerRepository();
+    repo = resolved.repo;
+    backendMode = resolved.backendMode;
+    log.info('Worker persistence backend connected successfully.', { backendMode });
   } catch (error) {
-    log.error('Worker failed to connect to database', error);
+    log.error('Worker failed to connect to persistence database', error);
     process.exit(1);
   }
 
-  log.info('Worker ready and listening for analysis jobs.', {
-    pid: process.pid,
-    concurrencyLimit: env.MAX_CONCURRENT_BROWSER_JOBS,
+  const queue = new DurableDatabaseJobQueue(repo);
+  const processor = new AnalysisJobProcessor(repo, new DefaultAnalysisBackend(), {
+    leaseDurationMs: env.WORKER_LEASE_DURATION_MS,
+    stageTimeoutMs: limits.pageTimeoutMs,
+    retryBaseDelayMs: env.JOB_RETRY_BASE_DELAY_MS,
+    retryMaxDelayMs: env.JOB_RETRY_MAX_DELAY_MS,
+    limits,
   });
 
-  // Keep worker process alive
+  const runner = new WorkerRunner(repo, queue, processor, {
+    concurrency: env.MAX_CONCURRENT_BROWSER_JOBS,
+    maxConcurrentPerUser: quotaPolicy.maxConcurrentRunning,
+    leaseDurationMs: env.WORKER_LEASE_DURATION_MS,
+    pollIntervalMs: env.WORKER_POLL_INTERVAL_MS,
+    recoveryIntervalMs: env.WORKER_RECOVERY_INTERVAL_MS,
+    retryBaseDelayMs: env.JOB_RETRY_BASE_DELAY_MS,
+    retryMaxDelayMs: env.JOB_RETRY_MAX_DELAY_MS,
+  });
+
+  activeRunner = runner;
+  await runner.start();
+
   const heartbeat = setInterval(() => {
-    if (!isShuttingDown) {
+    if (runner.isRunning) {
       log.debug('Worker heartbeat', {
-        activeJobs: activeJobCount,
+        workerId: runner.workerId,
+        activeJobs: runner.activeJobCount,
         memoryUsageMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
       });
     }
-  }, 60000);
+  }, 60_000);
 
-  // Graceful shutdown handlers
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
-    log.info(`Received ${signal}. Shutting down worker gracefully...`);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info(`Received ${signal}. Shutting down worker gracefully...`, {
+      workerId: runner.workerId,
+    });
     clearInterval(heartbeat);
 
-    // Wait for in-flight jobs to conclude (up to 10 seconds)
-    const deadline = Date.now() + 10000;
-    while (activeJobCount > 0 && Date.now() < deadline) {
-      log.info(`Waiting for ${activeJobCount} active jobs to complete...`);
-      await new Promise((r) => setTimeout(r, 1000));
+    await runner.stop(10_000);
+    if (backendMode === 'prisma') {
+      await prisma.$disconnect();
     }
-
-    await prisma.$disconnect();
-    log.info('Worker disconnected from database. Exiting cleanly.');
+    log.info('Worker exited cleanly.', { workerId: runner.workerId });
     process.exit(0);
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+
+  return runner;
 }
 
-// Allow direct CLI execution: node --loader ts-node/esm worker/index.ts
-if (process.argv[1]?.endsWith('worker/index.ts') || process.argv[1]?.endsWith('worker/index.js')) {
+if (
+  process.argv[1]?.endsWith('worker/index.ts') ||
+  process.argv[1]?.endsWith('worker/index.js')
+) {
   startWorker().catch((err) => {
     log.error('Fatal unhandled error in worker runner', err);
     process.exit(1);

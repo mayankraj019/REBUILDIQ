@@ -98,10 +98,18 @@ export const NewAnalysisForm: React.FC<NewAnalysisFormProps> = ({ initialUrl = '
     setIsSubmitting(true);
 
     try {
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `ui-${crypto.randomUUID()}`
+          : `ui-${Date.now()}`;
+
       const res = await fetch('/api/jobs', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(parsed.data),
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify({ ...parsed.data, idempotencyKey }),
       });
 
       if (res.status === 404 || res.status === 501) {
@@ -304,7 +312,7 @@ export const NewAnalysisForm: React.FC<NewAnalysisFormProps> = ({ initialUrl = '
       <div className="flex items-start space-x-2 text-xs text-navy-400 px-1">
         <Info className="w-4 h-4 shrink-0 mt-0.5 text-navy-400" aria-hidden="true" />
         <span>
-          Form validation and SSRF host detection are live. Job submission connects to <code className="font-mono">POST /api/jobs</code> once the background worker phase is implemented.
+          Form validation, SSRF protection, and durable background queue submission (<code className="font-mono">POST /api/jobs</code>) run asynchronously without keeping the request open.
         </span>
       </div>
     </div>

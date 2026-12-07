@@ -110,32 +110,50 @@ model UserSession {
   @@map("user_sessions")
 }
 
+enum ErrorCategory {
+  TRANSIENT
+  PERMANENT
+  TIMEOUT
+  CANCELLED
+  INTERNAL
+}
+
 model AnalysisJob {
-  id                 String    @id @default(uuid()) @db.Uuid
-  userId             String    @map("user_id") @db.Uuid
-  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  targetUrl          String    @map("target_url") @db.VarChar(2048)
-  normalizedDomain   String    @map("normalized_domain") @db.VarChar(255)
-  status             JobStatus @default(PENDING)
-  progressPercent    Int       @default(0) @map("progress_percent")
-  crawlDepth         Int       @default(1) @map("crawl_depth")
-  viewportsConfig    Json      @map("viewports_config")
-  idempotencyKey     String?   @map("idempotency_key") @db.VarChar(128)
-  workerId           String?   @map("worker_id") @db.VarChar(128)
-  leaseExpiresAt     DateTime? @map("lease_expires_at") @db.Timestamptz
-  heartbeatAt        DateTime? @map("heartbeat_at") @db.Timestamptz
-  attemptCount       Int       @default(0) @map("attempt_count")
-  maxAttempts        Int       @default(3) @map("max_attempts")
-  errorCode          String?   @map("error_code") @db.VarChar(50)
-  errorMessage       String?   @map("error_message")
-  durationMs         Int?      @map("duration_ms")
-  startedAt          DateTime? @map("started_at") @db.Timestamptz
-  completedAt        DateTime? @map("completed_at") @db.Timestamptz
-  cancelledAt        DateTime? @map("cancelled_at") @db.Timestamptz
-  cancellationReason String?   @map("cancellation_reason")
-  expiresAt          DateTime? @map("expires_at") @db.Timestamptz
-  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  id                     String         @id @default(uuid()) @db.Uuid
+  userId                 String         @map("user_id") @db.Uuid
+  user                   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  targetUrl              String         @map("target_url") @db.VarChar(2048)
+  normalizedDomain       String         @map("normalized_domain") @db.VarChar(255)
+  status                 JobStatus      @default(PENDING)
+  progressPercent        Int            @default(0) @map("progress_percent")
+  progressCompletedUnits Int            @default(0) @map("progress_completed_units")
+  progressTotalUnits     Int            @default(0) @map("progress_total_units")
+  currentStageLabel      String?        @map("current_stage_label") @db.VarChar(200)
+  crawlDepth             Int            @default(1) @map("crawl_depth")
+  viewportsConfig        Json           @map("viewports_config")
+  idempotencyKey         String?        @map("idempotency_key") @db.VarChar(128)
+  workerId               String?        @map("worker_id") @db.VarChar(128)
+  leaseExpiresAt         DateTime?      @map("lease_expires_at") @db.Timestamptz
+  heartbeatAt            DateTime?      @map("heartbeat_at") @db.Timestamptz
+  nextRunAt              DateTime?      @map("next_run_at") @db.Timestamptz
+  queuedAt               DateTime?      @map("queued_at") @db.Timestamptz
+  timeoutMs              Int            @default(180000) @map("timeout_ms")
+  deadlineAt             DateTime?      @map("deadline_at") @db.Timestamptz
+  cancelRequestedAt      DateTime?      @map("cancel_requested_at") @db.Timestamptz
+  attemptCount           Int            @default(0) @map("attempt_count")
+  maxAttempts            Int            @default(3) @map("max_attempts")
+  errorCategory          ErrorCategory? @map("error_category")
+  errorCode              String?        @map("error_code") @db.VarChar(50)
+  errorMessage           String?        @map("error_message")
+  lastErrorAt            DateTime?      @map("last_error_at") @db.Timestamptz
+  durationMs             Int?           @map("duration_ms")
+  startedAt              DateTime?      @map("started_at") @db.Timestamptz
+  completedAt            DateTime?      @map("completed_at") @db.Timestamptz
+  cancelledAt            DateTime?      @map("cancelled_at") @db.Timestamptz
+  cancellationReason     String?        @map("cancellation_reason")
+  expiresAt              DateTime?      @map("expires_at") @db.Timestamptz
+  createdAt              DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt              DateTime       @updatedAt @map("updated_at") @db.Timestamptz
 
   discoveredPages       DiscoveredPage[]
   pageEvidence          PageEvidence[]
@@ -151,6 +169,7 @@ model AnalysisJob {
   @@index([userId, createdAt(sort: Desc)])
   @@index([normalizedDomain])
   @@index([status, leaseExpiresAt, createdAt])
+  @@index([status, nextRunAt, createdAt])
   @@index([expiresAt])
   @@map("analysis_jobs")
 }

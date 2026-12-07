@@ -32,8 +32,18 @@ export const ServerEnvSchema = z.object({
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional(),
   ACCOUNT_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 
-  // Crawler / Worker Guardrails
-  MAX_CONCURRENT_BROWSER_JOBS: z.coerce.number().default(2),
+  // Crawler / Worker Guardrails & Job Orchestration
+  MAX_CONCURRENT_BROWSER_JOBS: z.coerce.number().int().min(1).max(20).default(2),
+  MAX_CONCURRENT_JOBS_PER_USER: z.coerce.number().int().min(1).max(10).default(2),
+  MAX_ACTIVE_JOBS_PER_USER: z.coerce.number().int().min(1).max(50).default(5),
+  MAX_JOBS_PER_USER_PER_DAY: z.coerce.number().int().min(1).max(500).default(25),
+  JOB_DEFAULT_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
+  JOB_RETRY_BASE_DELAY_MS: z.coerce.number().int().min(100).max(60000).default(2000),
+  JOB_RETRY_MAX_DELAY_MS: z.coerce.number().int().min(1000).max(600000).default(60000),
+  WORKER_LEASE_DURATION_MS: z.coerce.number().int().min(5000).max(600000).default(60000),
+  WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(30000).default(1500),
+  WORKER_RECOVERY_INTERVAL_MS: z.coerce.number().int().min(1000).max(300000).default(15000),
+  STATUS_POLL_INTERVAL_MS: z.coerce.number().int().min(500).max(30000).default(2000),
   BROWSER_PAGE_TIMEOUT_MS: z.coerce.number().default(30000),
   BROWSER_JOB_TIMEOUT_MS: z.coerce.number().default(180000),
   MAX_CRAWL_DEPTH: z.coerce.number().min(1).max(5).default(1),

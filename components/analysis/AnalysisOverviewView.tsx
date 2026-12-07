@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   CheckCircle2,
   Clock,
@@ -65,11 +66,100 @@ function getStepState(
 }
 
 export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job }) => {
+  const router = useRouter();
   const [evidenceTab, setEvidenceTab] = useState<'typography' | 'colors' | 'dom' | 'screenshots'>('typography');
   const [previewState, setPreviewState] = useState<PreviewSimulationState>('completed');
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+
+  const [liveStatus, setLiveStatus] = useState<JobStatus>(job.status);
+  const [liveProgress, setLiveProgress] = useState<number>(job.progressPercent);
+  const [liveCompletedUnits, setLiveCompletedUnits] = useState<number>(
+    job.progressCompletedUnits ?? 0
+  );
+  const [liveTotalUnits, setLiveTotalUnits] = useState<number>(job.progressTotalUnits ?? 0);
+  const [liveStageLabel, setLiveStageLabel] = useState<string | null>(
+    job.currentStageLabel ?? null
+  );
+  const [liveAttemptCount, setLiveAttemptCount] = useState<number>(job.attemptCount ?? 0);
+  const [liveMaxAttempts, setLiveMaxAttempts] = useState<number>(job.maxAttempts ?? 3);
+  const [liveErrorCode, setLiveErrorCode] = useState<string | null>(job.errorCode);
+  const [liveErrorCategory, setLiveErrorCategory] = useState<string | null>(
+    job.errorCategory ?? null
+  );
+  const [liveErrorMessage, setLiveErrorMessage] = useState<string | null>(job.errorMessage);
+  const [liveAuditLogs, setLiveAuditLogs] = useState(job.auditLogs);
+
+  const isTerminalStatus = (s: JobStatus) =>
+    s === 'COMPLETED' || s === 'FAILED' || s === 'CANCELLED';
+
+  useEffect(() => {
+    setLiveStatus(job.status);
+    setLiveProgress(job.progressPercent);
+    setLiveCompletedUnits(job.progressCompletedUnits ?? 0);
+    setLiveTotalUnits(job.progressTotalUnits ?? 0);
+    setLiveStageLabel(job.currentStageLabel ?? null);
+    setLiveAttemptCount(job.attemptCount ?? 0);
+    setLiveMaxAttempts(job.maxAttempts ?? 3);
+    setLiveErrorCode(job.errorCode);
+    setLiveErrorCategory(job.errorCategory ?? null);
+    setLiveErrorMessage(job.errorMessage);
+    setLiveAuditLogs(job.auditLogs);
+  }, [job]);
+
+  useEffect(() => {
+    if (job.isPreviewFixture || isTerminalStatus(liveStatus)) {
+      return;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/jobs/${job.id}/status`, { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const payload = await res.json().catch(() => null);
+        const snap = payload?.data;
+        if (!snap || cancelled) return;
+
+        const nextStatus = snap.job.status as JobStatus;
+        setLiveStatus(nextStatus);
+        setLiveProgress(snap.progress.percent);
+        setLiveCompletedUnits(snap.progress.completedUnits);
+        setLiveTotalUnits(snap.progress.totalUnits);
+        setLiveStageLabel(snap.progress.currentStageLabel);
+        setLiveAttemptCount(snap.job.attemptCount ?? 0);
+        setLiveMaxAttempts(snap.job.maxAttempts ?? 3);
+        setLiveErrorCode(snap.job.errorCode ?? null);
+        setLiveErrorCategory(snap.job.errorCategory ?? null);
+        setLiveErrorMessage(snap.job.errorMessage ?? null);
+        if (Array.isArray(snap.auditLogs)) {
+          setLiveAuditLogs(snap.auditLogs);
+        }
+
+        if (isTerminalStatus(nextStatus)) {
+          router.refresh();
+          return;
+        }
+
+        const nextInterval = Math.max(1500, Number(snap.pollAfterMs) || 2000);
+        timer = setTimeout(poll, nextInterval);
+      } catch {
+        if (!cancelled) {
+          timer = setTimeout(poll, 3000);
+        }
+      }
+    };
+
+    timer = setTimeout(poll, 1500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [job.id, job.isPreviewFixture, liveStatus, router]);
 
   const effectiveStatus: JobStatus = job.isPreviewFixture
     ? previewState === 'running'
@@ -77,7 +167,7 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
       : previewState === 'failed'
       ? 'FAILED'
       : 'COMPLETED'
-    : job.status;
+    : liveStatus;
 
   const effectiveProgress = job.isPreviewFixture
     ? previewState === 'running'
@@ -85,15 +175,44 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
       : previewState === 'failed'
       ? 15
       : 100
-    : job.progressPercent;
+    : liveProgress;
 
   const firstEvidence = job.evidence[0] || null;
 
   const handleDisconnectedJobAction = (actionName: string) => {
     setDeleteDialogOpen(false);
     setActionMessage(
-      `${actionName} requires the /api/jobs/[id] backend worker controls (scheduled for Phases 3–4). No database records were modified.`
+      `${actionName} is disabled in Preview Fixture mode. Submit a live URL from New Analysis to test real orchestration.`
     );
+  };
+
+  const handleCancelJob = async () => {
+    if (job.isPreviewFixture) {
+      handleDisconnectedJobAction('Preview job cancellation');
+      return;
+    }
+
+    setIsCancelling(true);
+    setActionMessage(null);
+    try {
+      const res = await fetch(`/api/jobs/${job.id}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Cancelled by user from analysis overview' }),
+      });
+      const payload = await res.json().catch(() => null);
+      if (!res.ok || !payload?.success) {
+        setActionMessage(payload?.error?.message || 'Unable to cancel analysis job.');
+        return;
+      }
+      setLiveStatus('CANCELLED');
+      setLiveStageLabel('Cancelled by user');
+      router.refresh();
+    } catch {
+      setActionMessage('Network error while attempting to cancel analysis job.');
+    } finally {
+      setIsCancelling(false);
+    }
   };
 
   const handleConfirmDelete = async () => {
@@ -203,12 +322,13 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
               </div>
 
               <div className="flex items-center space-x-2">
-                {effectiveStatus !== 'COMPLETED' && effectiveStatus !== 'FAILED' && (
+                {!isTerminalStatus(effectiveStatus) && (
                   <Button
                     variant="outline"
                     size="sm"
+                    isLoading={isCancelling}
                     leftIcon={<Ban className="w-3.5 h-3.5" />}
-                    onClick={() => handleDisconnectedJobAction('Job cancellation')}
+                    onClick={handleCancelJob}
                   >
                     Cancel Job
                   </Button>
@@ -232,10 +352,25 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
                 effectiveStatus === 'COMPLETED'
                   ? 'Pipeline complete — empirical evidence & blueprint ready'
                   : effectiveStatus === 'FAILED'
-                  ? 'Execution halted'
-                  : 'Worker pipeline stage progress (SSE stream awaits Phases 3–4)'
+                  ? `Execution halted${liveErrorCategory ? ` (${liveErrorCategory})` : ''}`
+                  : effectiveStatus === 'CANCELLED'
+                  ? 'Analysis cancelled'
+                  : liveTotalUnits > 0
+                  ? `${liveCompletedUnits}/${liveTotalUnits} work units · ${
+                      liveStageLabel || 'Inspecting in background worker'
+                    }`
+                  : liveStageLabel || 'Queued for background worker inspection'
               }
             />
+
+            {!job.isPreviewFixture && liveAttemptCount > 0 && (
+              <p className="text-[11px] font-mono text-navy-400">
+                Attempt {liveAttemptCount} of {liveMaxAttempts}
+                {effectiveStatus === 'QUEUED' && liveErrorCode
+                  ? ` · Last failure: ${liveErrorCode} (waiting backoff retry)`
+                  : ''}
+              </p>
+            )}
 
             {/* Step Indicators */}
             <ol className="grid grid-cols-1 sm:grid-cols-5 gap-3 pt-1">
@@ -272,11 +407,23 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
               })}
             </ol>
 
-            {/* Error State Detail */}
+            {/* Error / Cancelled State Detail */}
             {effectiveStatus === 'FAILED' && (
-              <Alert variant="error" title={job.errorCode || 'SSRF_BLOCKED — Navigation Aborted'}>
-                {job.errorMessage ||
+              <Alert
+                variant="error"
+                title={
+                  liveErrorCode
+                    ? `${liveErrorCode}${liveErrorCategory ? ` (${liveErrorCategory})` : ''}`
+                    : 'ANALYSIS_FAILED'
+                }
+              >
+                {liveErrorMessage ||
                   'Target resolution matched a restricted subnet (169.254.169.254 / loopback) or timed out during controlled browser navigation. Re-check the destination URL and retry.'}
+              </Alert>
+            )}
+            {effectiveStatus === 'CANCELLED' && (
+              <Alert variant="warning" title="JOB_CANCELLED">
+                This analysis job was cancelled before completion. No further worker retries will run.
               </Alert>
             )}
 
@@ -530,11 +677,11 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
               Job Audit Log
             </h2>
 
-            {job.auditLogs.length === 0 ? (
+            {liveAuditLogs.length === 0 ? (
               <p className="text-xs text-navy-400">No audit log events recorded yet.</p>
             ) : (
               <div className="bg-navy-500 text-cream-100 rounded-md p-4 font-mono text-xs space-y-2 overflow-x-auto">
-                {job.auditLogs.map((entry) => (
+                {liveAuditLogs.map((entry) => (
                   <div key={entry.id} className="flex items-start space-x-3">
                     <span className="text-cream-300/70 shrink-0">
                       {new Date(entry.timestamp).toLocaleTimeString()}

@@ -145,8 +145,23 @@ export const CreateJobInputSchema = z.object({
   viewports: z
     .array(z.enum(['mobile', 'tablet', 'desktop']))
     .min(1, 'Select at least one viewport preset')
+    .max(3)
     .default(['desktop']),
+  idempotencyKey: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[a-zA-Z0-9._:-]+$/, 'idempotencyKey must be alphanumeric or . _ : -')
+    .optional(),
+  timeoutMs: z.number().int().min(5000).max(600000).optional(),
 });
+
+export const CancelJobInputSchema = z
+  .object({
+    reason: z.string().trim().max(300, 'Reason cannot exceed 300 characters').optional(),
+  })
+  .optional();
 
 export const UserResponseSchema = z.object({
   id: z.string(),

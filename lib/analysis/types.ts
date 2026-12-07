@@ -131,6 +131,13 @@ export interface AnalysisJobSummary {
   normalizedDomain: string;
   status: JobStatus;
   progressPercent: number;
+  progressCompletedUnits?: number;
+  progressTotalUnits?: number;
+  currentStageLabel?: string | null;
+  attemptCount?: number;
+  maxAttempts?: number;
+  errorCategory?: string | null;
+  nextRunAt?: string | null;
   crawlDepth: number;
   viewports: ViewportPreset[];
   errorCode: string | null;
@@ -139,6 +146,7 @@ export interface AnalysisJobSummary {
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
+  cancelledAt?: string | null;
   pageCount: number;
   hasBlueprint: boolean;
   isPreviewFixture?: boolean;
