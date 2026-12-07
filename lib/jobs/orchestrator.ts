@@ -10,6 +10,7 @@ import {
   clampJobResourceLimits,
   getQuotaPolicyFromEnv,
   getResourceLimitsFromEnv,
+  type JobResourceLimits,
   type UserQuotaPolicy,
 } from './quotas';
 import { validatePublicTargetUrl, type SsrfValidationOptions } from './ssrf';
@@ -33,6 +34,7 @@ export interface SubmitAnalysisJobResult {
 
 export interface OrchestratorOptions {
   quotaPolicy?: UserQuotaPolicy;
+  limits?: JobResourceLimits;
   ssrfOptions?: SsrfValidationOptions;
   defaultMaxAttempts?: number;
 }
@@ -65,7 +67,7 @@ export class JobOrchestrator {
   ) {}
 
   async submitJob(params: SubmitAnalysisJobParams): Promise<SubmitAnalysisJobResult> {
-    const limits = getResourceLimitsFromEnv();
+    const limits = this.options.limits ?? getResourceLimitsFromEnv();
     const quotaPolicy = this.options.quotaPolicy ?? getQuotaPolicyFromEnv();
     const clamped = clampJobResourceLimits(
       {

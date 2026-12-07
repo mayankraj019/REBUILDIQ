@@ -21,6 +21,11 @@ import {
   getQuotaPolicyFromEnv,
   getResourceLimitsFromEnv,
 } from '../lib/jobs';
+import {
+  PlaywrightInspectionBackend,
+  resolveChromiumExecutablePath,
+} from '../lib/inspection';
+import { resolveArtifactStorageService } from '../lib/storage';
 
 const log = logger.forContext('Worker');
 
@@ -94,7 +99,25 @@ export async function startWorker(): Promise<WorkerRunner> {
   }
 
   const queue = new DurableDatabaseJobQueue(repo);
-  const processor = new AnalysisJobProcessor(repo, new DefaultAnalysisBackend(), {
+  const chromiumPath = resolveChromiumExecutablePath();
+  const useStubEngine = process.env.INSPECTION_ENGINE === 'stub';
+  const backend =
+    !useStubEngine && (chromiumPath || process.env.INSPECTION_ENGINE === 'playwright')
+      ? new PlaywrightInspectionBackend({
+          storage: resolveArtifactStorageService(
+            backendMode === 'supabase-admin' ? createSupabaseAdminClient() : null
+          ),
+          useIsolatedSubprocess: true,
+          executablePath: chromiumPath,
+        })
+      : new DefaultAnalysisBackend();
+
+  log.info('Configured worker inspection backend', {
+    engine: backend instanceof PlaywrightInspectionBackend ? 'playwright-isolated' : 'stub',
+    chromiumDetected: Boolean(chromiumPath),
+  });
+
+  const processor = new AnalysisJobProcessor(repo, backend, {
     leaseDurationMs: env.WORKER_LEASE_DURATION_MS,
     stageTimeoutMs: limits.pageTimeoutMs,
     retryBaseDelayMs: env.JOB_RETRY_BASE_DELAY_MS,

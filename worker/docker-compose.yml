@@ -1,0 +1,37 @@
+services:
+  rebuildiq-inspector-worker:
+    build:
+      context: ..
+      dockerfile: worker/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
+    networks:
+      - public_egress_only
+    environment:
+      NODE_ENV: production
+      INSPECTION_ENGINE: playwright
+      ENABLE_SSRF_FIREWALL: "true"
+      MAX_CONCURRENT_BROWSER_JOBS: "2"
+      BROWSER_PAGE_TIMEOUT_MS: "30000"
+      BROWSER_JOB_TIMEOUT_MS: "180000"
+      MAX_CRAWL_DEPTH: "3"
+      MAX_PAGES_PER_JOB: "5"
+      INTERNAL_BLOCKED_HOSTS: "web,app,postgres,supabase,redis,metadata.google.internal"
+      # Never pass SESSION_SECRET or client auth credentials into the inspection worker.
+      # Scoped queue/storage credentials belong only on the host supervisor tier;
+      # worker/browser-worker-child.mjs strips all env secrets before launching Chromium.
+
+networks:
+  public_egress_only:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masq: "true"

@@ -523,18 +523,45 @@ export class AnalysisJobProcessor {
           });
         };
 
-        const artifact = await runWithStageTimeout(
-          (stageSignal) =>
-            this.backend.inspectPage(
-              { ...ctx, signal: stageSignal },
-              current.url,
-              current.depth,
-              current.isEntry
-            ),
-          ctx.pageTimeoutMs,
-          'PAGE_NAVIGATION_TIMEOUT',
-          abortController.signal
-        );
+        let artifact: InspectedPageArtifact;
+        try {
+          artifact = await runWithStageTimeout(
+            (stageSignal) =>
+              this.backend.inspectPage(
+                { ...ctx, signal: stageSignal },
+                current.url,
+                current.depth,
+                current.isEntry
+              ),
+            ctx.pageTimeoutMs,
+            'PAGE_NAVIGATION_TIMEOUT',
+            abortController.signal
+          );
+        } catch (pageErr) {
+          // For secondary linked pages (depth > 0), record inaccessible content cleanly
+          // instead of aborting the entire job — unless SSRF, lease loss, or cancellation occurred.
+          const errCode = (pageErr as { code?: string })?.code;
+          const isSecurityOrControlAbort =
+            pageErr instanceof JobCancelledError ||
+            pageErr instanceof StaleWorkerLeaseError ||
+            errCode === 'SSRF_VIOLATION' ||
+            errCode === 'SSRF_REDIRECT_BLOCKED';
+
+          if (!current.isEntry && !isSecurityOrControlAbort) {
+            const classifiedPageErr = classifyJobError(pageErr);
+            await this.repo.upsertDiscoveredPage(jobId, userId, {
+              url: current.url,
+              depth: current.depth,
+              isEntryPage: false,
+              httpStatus: (pageErr as { statusCode?: number })?.statusCode ?? null,
+              errorCode: classifiedPageErr.code,
+              status: 'FAILED',
+            });
+            completedUnits += 1;
+            continue;
+          }
+          throw pageErr;
+        }
 
         await this.repo.recordPageEvidenceAndScreenshots(jobId, userId, {
           ...artifact.evidence,
