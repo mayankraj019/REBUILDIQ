@@ -2,6 +2,7 @@ import type { DurableJobStatus } from './state-machine';
 import type { ClassifiedFailure, FailureCategory, RetryBackoffOptions } from '@/lib/jobs/errors';
 import type { ProgressSnapshot } from '@/lib/jobs/progress';
 import type { UserQuotaUsage } from '@/lib/jobs/quotas';
+import type { PageExtractedEvidence } from '@/lib/inspection/evidence-schema';
 
 export type DiscoveredPageStatus =
   | 'DISCOVERED'
@@ -86,6 +87,7 @@ export interface RecordPageEvidenceInput {
   domSnapshotStorageKey?: string | null;
   screenshots?: RecordScreenshotInput[];
   eventIdempotencyKey?: string;
+  structuredEvidence?: PageExtractedEvidence;
 }
 
 export interface ImplementationPromptInput {

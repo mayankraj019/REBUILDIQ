@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { DiscoveryCoverageSummary } from '@/lib/inspection/layout-analyzer';
+import type { SiteExtractedEvidence } from '@/lib/inspection/evidence-schema';
 
 export type JobStatus =
   | 'PENDING'
@@ -175,6 +176,7 @@ export interface AnalysisJobDetail extends AnalysisJobSummary {
   auditLogs: AuditLogEntry[];
   discoveredPages?: DiscoveredRouteView[];
   discoveryCoverage?: DiscoveryCoverageSummary | null;
+  siteEvidence?: SiteExtractedEvidence | null;
 }
 
 /**

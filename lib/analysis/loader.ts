@@ -13,6 +13,10 @@ import {
   ViewportPreset,
 } from './types';
 import type { DiscoveryCoverageSummary } from '@/lib/inspection/layout-analyzer';
+import {
+  SiteExtractedEvidenceSchema,
+  type SiteExtractedEvidence,
+} from '@/lib/inspection/evidence-schema';
 import { UI_PREVIEW_FIXTURE } from './preview-fixture';
 import { isValidUuid } from '@/lib/auth/schemas';
 
@@ -215,7 +219,7 @@ export async function loadAnalysisDetailOrNotFound(
         : Promise.resolve({ data: null, error: null }),
       supabase
         .from('analysis_results')
-        .select('architecture_summary, evidence_coverage')
+        .select('architecture_summary, evidence_coverage, design_token_summary')
         .eq('job_id', jobId)
         .maybeSingle(),
       supabase
@@ -372,6 +376,18 @@ export async function loadAnalysisDetailOrNotFound(
     };
   });
 
+  const parsedTokenSummary = parseJsonValue<Record<string, unknown> | null>(
+    analysisResultRes.data?.design_token_summary,
+    null
+  );
+  const parsedSiteEvidence =
+    parsedTokenSummary && typeof parsedTokenSummary === 'object' && parsedTokenSummary.siteEvidence
+      ? SiteExtractedEvidenceSchema.safeParse(parsedTokenSummary.siteEvidence)
+      : null;
+  const siteEvidence: SiteExtractedEvidence | null = parsedSiteEvidence?.success
+    ? parsedSiteEvidence.data
+    : null;
+
   return {
     id: job.id,
     targetUrl: job.target_url,
@@ -402,5 +418,6 @@ export async function loadAnalysisDetailOrNotFound(
     auditLogs,
     discoveredPages,
     discoveryCoverage,
+    siteEvidence,
   };
 }

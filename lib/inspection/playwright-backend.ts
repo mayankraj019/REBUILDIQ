@@ -12,6 +12,12 @@ import {
   analyzeSiteLayoutAndComponents,
   type DiscoveryCoverageSummary,
 } from './layout-analyzer';
+import {
+  buildPageExtractedEvidence,
+  synthesizeSiteExtractedEvidence,
+} from './evidence-extractor';
+import type { PageExtractedEvidence } from './evidence-schema';
+import { sanitizeExtractedPageData } from './extractor';
 import { executePlaywrightInspection } from './sandbox-bridge';
 import type { PlaywrightInspectorOptions } from './playwright-inspector';
 
@@ -95,41 +101,53 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
     const primaryEvidence = collectedEvidence[0];
     const siteLayout = analyzeSiteLayoutAndComponents(collectedEvidence);
 
-    // Aggregate observed colors and typography across ALL accessible inspected pages
-    const mergedColorMap = new Map<string, { hex: string; usage: string }>();
-    const mergedTypoMap = new Map<
-      string,
-      { role: string; fontFamily: string; fontSize: string; fontWeight: string }
-    >();
-
-    for (const ev of collectedEvidence) {
-      const colors = Array.isArray(ev.computedColors)
-        ? (ev.computedColors as Array<{ hex: string; usage: string }>)
-        : [];
-      for (const c of colors) {
-        if (c.hex && !mergedColorMap.has(c.hex)) {
-          mergedColorMap.set(c.hex, c);
-        }
+    // Derive Zod-validated PageExtractedEvidence for every inspected page
+    const pageEvidenceDocs: PageExtractedEvidence[] = collectedEvidence.map((ev) => {
+      if (ev.structuredEvidence) {
+        return ev.structuredEvidence;
       }
+      const fallbackRaw = sanitizeExtractedPageData(ev.pageUrl, {
+        pageTitle: ev.pageTitle,
+        meta: (ev.metaTags ?? {}) as Record<string, string>,
+        scrollHeight: 0,
+        domNodeCount: ev.domNodeCount ?? 0,
+        domOutline: Array.isArray(ev.domStructure) ? (ev.domStructure as any[]) : [],
+        typography: Array.isArray(ev.computedTypography) ? (ev.computedTypography as any[]) : [],
+        colors: Array.isArray(ev.computedColors) ? (ev.computedColors as any[]) : [],
+        spacing: Array.isArray(ev.computedSpacing) ? (ev.computedSpacing as any[]) : [],
+        detectedComponents: Array.isArray(ev.detectedComponents)
+          ? (ev.detectedComponents as string[])
+          : [],
+        links: [],
+        hasPasswordInput: false,
+        hasCaptchaWidget: false,
+        bodyTextSnippet: '',
+      });
+      return buildPageExtractedEvidence({
+        pageUrl: ev.pageUrl,
+        sanitized: fallbackRaw,
+      });
+    });
 
-      const typo = Array.isArray(ev.computedTypography)
-        ? (ev.computedTypography as Array<{
-            role: string;
-            fontFamily: string;
-            fontSize: string;
-            fontWeight: string;
-          }>)
-        : [];
-      for (const t of typo) {
-        if (t.role && !mergedTypoMap.has(t.role)) {
-          mergedTypoMap.set(t.role, t);
-        }
-      }
-    }
+    const siteEvidence = synthesizeSiteExtractedEvidence({
+      normalizedDomain: ctx.normalizedDomain,
+      pages: pageEvidenceDocs,
+      viewportsTested: ctx.viewports,
+    });
 
-    const observedColors = Array.from(mergedColorMap.values());
-    const observedTypography = Array.from(mergedTypoMap.values());
-    const observedComponents = siteLayout.recurringComponents.map((c) => c.component);
+    const extractedEvidenceKey = `${ctx.userId}/${ctx.jobId}/extracted-evidence.json`;
+    await this.storage.upload(
+      extractedEvidenceKey,
+      Buffer.from(JSON.stringify(siteEvidence, null, 2), 'utf8'),
+      'application/json'
+    );
+
+    const observedComponents = Array.from(
+      new Set([
+        ...siteLayout.recurringComponents.map((c) => c.component),
+        ...siteEvidence.reusableComponents.map((c) => c.componentName),
+      ])
+    );
 
     const totalScreenshots = collectedEvidence.reduce(
       (sum, ev) => sum + (ev.screenshots?.length ?? 0),
@@ -144,47 +162,76 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
     );
 
     const paletteColors =
-      observedColors.length > 0
-        ? observedColors.slice(0, 8).map((c, idx) => ({
-            name: `Observed Token ${idx + 1}`,
+      siteEvidence.dominantColors.length > 0
+        ? siteEvidence.dominantColors.slice(0, 8).map((c, idx) => ({
+            name: `Observed Color ${idx + 1} (${c.semanticRoleEstimate})`,
             hex: sanitizeUntrustedText(c.hex, 20),
-            role: sanitizeUntrustedText(c.usage, 60),
+            role: `${sanitizeUntrustedText(c.usage, 60)} [${c.provenance.selectorHint}]`,
           }))
-        : [{ name: 'Primary Ink', hex: '#14213D', role: 'default' }];
+        : [];
 
     const typographyTokens =
-      observedTypography.length > 0
-        ? observedTypography.map((t) => ({
-            token: sanitizeUntrustedText(t.role, 30).toLowerCase().replace(/\s+/g, '-'),
+      siteEvidence.typographyHierarchy.length > 0
+        ? siteEvidence.typographyHierarchy.map((t) => ({
+            token: sanitizeUntrustedText(t.role, 30).toLowerCase().replace(/[^a-z0-9]+/g, '-'),
             font: sanitizeUntrustedText(t.fontFamily, 80),
             size: sanitizeUntrustedText(t.fontSize, 20),
             weight: sanitizeUntrustedText(t.fontWeight, 20),
           }))
-        : [{ token: 'body', font: 'system-ui', size: '16px', weight: '400' }];
+        : [];
 
-    const componentNodes =
-      siteLayout.recurringComponents.length > 0
-        ? siteLayout.recurringComponents.map((comp) => ({
-            name: sanitizeUntrustedText(comp.component, 40),
-            purpose: comp.sharedShell
-              ? `Shared layout shell component detected across ${comp.pageCount}/${comp.totalInspected} inspected page(s)`
-              : `Component observed on ${comp.pageCount}/${comp.totalInspected} inspected page(s)`,
-            observedSource: sanitizeUntrustedText(
-              primaryEvidence?.pageTitle || ctx.normalizedDomain,
-              80
-            ),
-            props: ['className', 'children'],
+    const observedRadii = Array.from(
+      new Set(
+        siteEvidence.buttons
+          .map((b) => b.borderRadius)
+          .filter((r): r is string => Boolean(r && r !== '0px'))
+      )
+    ).slice(0, 8);
+
+    const observedSpacingScale = Array.from(
+      new Set(siteEvidence.spacingScale.map((s) => s.value))
+    ).slice(0, 12);
+
+    const componentNodes = [
+      ...siteEvidence.sharedComponents.map((sc) => ({
+        name: sanitizeUntrustedText(sc.componentName, 48),
+        purpose: `Shared cross-page component (${sc.pageCount}/${sc.totalPagesInspected} pages, consistency ${Math.round(sc.consistencyScore * 100)}%)`,
+        observedSource: sanitizeUntrustedText(
+          sc.provenanceList[0]
+            ? `${sc.provenanceList[0].selectorHint} (${sc.provenanceList[0].pageUrl})`
+            : ctx.normalizedDomain,
+          120
+        ),
+        props: ['className', 'children'],
+      })),
+      ...siteEvidence.pageSpecificSections.flatMap((ps) =>
+        ps.sections.slice(0, 6).map((sec) => ({
+          name: sanitizeUntrustedText(sec.sectionKey, 48),
+          purpose: `Page-specific ${sec.sectionRoleEstimate}${sec.headingText ? `: "${sanitizeUntrustedText(sec.headingText, 60)}"` : ''}`,
+          observedSource: sanitizeUntrustedText(`${sec.provenance.selectorHint} (${sec.provenance.pageUrl})`, 120),
+          props: ['children'],
+        }))
+      ),
+    ];
+
+    const mappedInteractions =
+      siteEvidence.visibleInteractions.length > 0
+        ? siteEvidence.visibleInteractions.slice(0, 12).map((vi) => ({
+            component: `${vi.elementTag} (${vi.triggerLabel})`,
+            trigger: vi.interactionKind,
+            expectedState: `${vi.probeMode}: ${vi.observedOutcome}`,
+            accessibilityNote: `Provenance: ${vi.provenance.selectorHint} on ${vi.provenance.pageUrl}`,
           }))
         : [
             {
-              name: 'PageShell',
-              purpose: 'Primary semantic layout shell',
-              observedSource: ctx.normalizedDomain,
-              props: ['children'],
+              component: 'Static Document',
+              trigger: 'None observed in visible DOM',
+              expectedState: 'No interactive disclosure, tab, or stateful controls observed; interactive behavior uncertain.',
+              accessibilityNote: 'Maintain landmark semantics and keyboard navigation',
             },
           ];
 
-    const summary = `Observed ${collectedEvidence.length} public page(s) on ${ctx.normalizedDomain} (${totalScreenshots} screenshot captures across ${ctx.viewports.join(', ')}; partial controlled coverage). Primary title: "${sanitizeUntrustedText(primaryEvidence?.pageTitle || ctx.normalizedDomain, 120)}".`;
+    const summary = `Observed ${collectedEvidence.length} public page(s) on ${ctx.normalizedDomain} (${totalScreenshots} screenshot captures across ${ctx.viewports.join(', ')}; partial controlled coverage; ${siteEvidence.directVsInferredManifest.exactComputedCount} computed + ${siteEvidence.directVsInferredManifest.exactDomCount} DOM direct observations). Primary title: "${sanitizeUntrustedText(primaryEvidence?.pageTitle || ctx.normalizedDomain, 120)}".`;
 
     return {
       provider: 'mock',
@@ -194,8 +241,11 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
       designTokenSummary: {
         palette: paletteColors.map((c) => c.hex),
         typographyCount: typographyTokens.length,
+        spacingScale: observedSpacingScale,
         commonLayouts: siteLayout.commonLayouts,
         recurringComponents: siteLayout.recurringComponents,
+        extractedEvidenceStorageKey: extractedEvidenceKey,
+        siteEvidence,
       },
       evidenceCoverage: discoveryReport ?? {
         coverageMode: 'PARTIAL_CONTROLLED',
@@ -208,24 +258,27 @@ export class PlaywrightInspectionBackend implements JobExecutionBackend {
           recurringComponents: siteLayout.recurringComponents,
         },
       },
-      confidenceScore: 0.9,
+      confidenceScore: siteEvidence.uncertainties.length > 0 ? 0.85 : 0.92,
       rawArtifactStorageKey,
       blueprintVersion: '1.0.0',
       designSystemSpec: {
         colors: paletteColors,
         typography: typographyTokens,
-        spacingScale: ['8px', '16px', '24px', '32px', '64px'],
-        radii: ['6px', '8px', '12px'],
+        spacingScale: observedSpacingScale,
+        radii: observedRadii,
       },
-      componentArchitecture: componentNodes,
-      stateInteractions: [
-        {
-          component: componentNodes[0]?.name || 'Navigation',
-          trigger: 'Viewport resize / keyboard focus',
-          expectedState: 'Adapts cleanly across inspected breakpoints with accessible focus rings',
-          accessibilityNote: 'Maintain landmark semantics and keyboard navigation',
-        },
-      ],
+      componentArchitecture:
+        componentNodes.length > 0
+          ? componentNodes
+          : [
+              {
+                name: 'MinimalDocumentShell',
+                purpose: 'Minimal DOM structure observed; reusable visual components could not be confidently derived.',
+                observedSource: primaryEvidence?.pageUrl || ctx.normalizedDomain,
+                props: ['children'],
+              },
+            ],
+      stateInteractions: mappedInteractions,
       recommendedStack: [
         {
           layer: 'Framework',

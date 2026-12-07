@@ -11,7 +11,15 @@ import { SSRFError } from '@/lib/errors';
 import { CategorizedJobError, JobCancelledError, JobTimeoutError } from '@/lib/jobs/errors';
 import { resolveAndPinDestination, validateUrlPolicySyntax } from '@/lib/jobs/ssrf';
 import { SsrfEgressProxy } from './egress-proxy';
-import { sanitizeExtractedPageData, type RawBrowserExtraction } from './extractor';
+import {
+  sanitizeExtractedPageData,
+  type RawBrowserExtraction,
+  type RawResponsiveViewportSnapshot,
+} from './extractor';
+import {
+  buildPageExtractedEvidence,
+  type ProbedInteractionResult,
+} from './evidence-extractor';
 import { detectAccessRestrictionOrCaptcha, sanitizePublicUrl } from './sanitizer';
 import {
   buildHardenedChromiumArgs,
@@ -271,6 +279,13 @@ export async function runIsolatedChildBrowserInspection(
       }
     }
 
+    const structuredEvidence = buildPageExtractedEvidence({
+      pageUrl: sanitized.finalUrl,
+      sanitized,
+      responsiveLayouts: (childResult.responsiveLayouts ?? []) as RawResponsiveViewportSnapshot[],
+      probedInteractions: (childResult.probedInteractions ?? []) as ProbedInteractionResult[],
+    });
+
     const domSnapshotKey = `${input.userId}/${input.jobId}/dom-snapshot-${urlSlug}.json`;
     await storage.upload(
       domSnapshotKey,
@@ -281,6 +296,7 @@ export async function runIsolatedChildBrowserInspection(
           metaTags: sanitized.meta,
           domOutline: sanitized.domOutline,
           domNodeCount: sanitized.domNodeCount,
+          structuredEvidence,
         }),
         'utf8'
       ),
@@ -315,6 +331,7 @@ export async function runIsolatedChildBrowserInspection(
       domNodeCount: sanitized.domNodeCount,
       domSnapshotStorageKey: domSnapshotKey,
       screenshots,
+      structuredEvidence,
     };
 
     return {

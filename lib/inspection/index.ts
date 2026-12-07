@@ -3,6 +3,8 @@ export * from './worker-isolation';
 export * from './sanitizer';
 export * from './discovery';
 export * from './layout-analyzer';
+export * from './evidence-schema';
+export * from './evidence-extractor';
 export * from './extractor';
 export * from './playwright-inspector';
 export * from './sandbox-bridge';

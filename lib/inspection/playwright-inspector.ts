@@ -19,9 +19,15 @@ import {
 import { SsrfEgressProxy, type BlockedEgressEvent } from './egress-proxy';
 import {
   browserEvaluateDomScript,
+  browserEvaluateResponsiveSnapshotScript,
   sanitizeExtractedPageData,
+  type RawResponsiveViewportSnapshot,
   type SanitizedBrowserExtraction,
 } from './extractor';
+import {
+  buildPageExtractedEvidence,
+  probePlaywrightSafeInteractions,
+} from './evidence-extractor';
 import { detectAccessRestrictionOrCaptcha, sanitizePublicUrl } from './sanitizer';
 import type { DynamicNavigationSignals, ExtractedLinkCandidate } from './discovery';
 import {
@@ -411,9 +417,10 @@ export class PlaywrightSiteInspector {
         );
       }
 
-      // Step 6: Capture viewport (& optional bounded full-page) screenshots -> Object Storage
+      // Step 6: Capture viewport (& optional bounded full-page) screenshots + responsive layout metrics
       const urlSlug = crypto.createHash('sha1').update(sanitized.finalUrl).digest('hex').slice(0, 10);
       const screenshots: RecordScreenshotInput[] = [];
+      const responsiveLayouts: RawResponsiveViewportSnapshot[] = [];
 
       for (let i = 0; i < input.viewports.length; i++) {
         if (input.signal.aborted) {
@@ -422,6 +429,13 @@ export class PlaywrightSiteInspector {
         const vp = input.viewports[i];
         const vpSpec = VIEWPORT_MAP[vp];
         await page.setViewportSize({ width: vpSpec.width, height: vpSpec.height });
+
+        const vpSnapshot = await page
+          .evaluate(browserEvaluateResponsiveSnapshotScript, vp)
+          .catch(() => null);
+        if (vpSnapshot) {
+          responsiveLayouts.push(vpSnapshot);
+        }
 
         const pngBuffer = await page.screenshot({
           type: 'png',
@@ -477,7 +491,17 @@ export class PlaywrightSiteInspector {
         });
       }
 
-      // Offload DOM snapshot JSON to object storage
+      // Run strictly safe read-only interaction probes after screenshots are captured
+      const probedInteractions = await probePlaywrightSafeInteractions(page);
+
+      const structuredEvidence = buildPageExtractedEvidence({
+        pageUrl: sanitized.finalUrl,
+        sanitized,
+        responsiveLayouts,
+        probedInteractions,
+      });
+
+      // Offload DOM snapshot + structured evidence JSON to object storage
       const domSnapshotKey = `${input.userId}/${input.jobId}/dom-snapshot-${urlSlug}.json`;
       await this.storage.upload(
         domSnapshotKey,
@@ -488,6 +512,7 @@ export class PlaywrightSiteInspector {
             metaTags: sanitized.meta,
             domOutline: sanitized.domOutline,
             domNodeCount: sanitized.domNodeCount,
+            structuredEvidence,
           }),
           'utf8'
         ),
@@ -532,6 +557,7 @@ export class PlaywrightSiteInspector {
           domNodeCount: sanitized.domNodeCount,
           domSnapshotStorageKey: domSnapshotKey,
           screenshots,
+          structuredEvidence,
         },
       };
     } finally {

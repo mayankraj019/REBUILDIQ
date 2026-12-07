@@ -1012,6 +1012,182 @@ export const AnalysisOverviewView: React.FC<AnalysisOverviewViewProps> = ({ job 
             </section>
           )}
 
+          {/* Extracted Design Evidence, Provenance & Uncertainties */}
+          {job.siteEvidence && (
+            <section
+              aria-labelledby="design-evidence-heading"
+              className="bg-white rounded-lg border border-cream-300 p-5 sm:p-6 space-y-5"
+            >
+              {(() => {
+                const ev = job.siteEvidence;
+                return (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2
+                            id="design-evidence-heading"
+                            className="text-base font-bold text-navy-500"
+                          >
+                            Extracted Design Evidence &amp; Provenance
+                          </h2>
+                          <span className="text-[11px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                            Schema v{ev.schemaVersion} &middot; Observed vs Inferred
+                          </span>
+                        </div>
+                        <p className="text-xs text-navy-400 mt-1">
+                          Browser-measured layout widths, grids/flexbox, controls, responsive shifts, media, interactions, and explicit uncertainties.
+                        </p>
+                      </div>
+                      <div className="text-xs font-mono text-navy-400">
+                        {ev.pageCount} page(s) &middot; {ev.viewportsTested.join(', ')}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                        <div className="text-[11px] text-navy-400">Exact Computed Styles</div>
+                        <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                          {ev.directVsInferredManifest.exactComputedCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                        <div className="text-[11px] text-navy-400">Exact DOM &amp; Probes</div>
+                        <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                          {ev.directVsInferredManifest.exactDomCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                        <div className="text-[11px] text-navy-400">Derived Estimates</div>
+                        <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                          {ev.directVsInferredManifest.derivedEstimateCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-md bg-cream-50 border border-cream-200">
+                        <div className="text-[11px] text-navy-400">Inferred Patterns</div>
+                        <div className="text-sm font-mono font-bold text-navy-500 mt-0.5">
+                          {ev.directVsInferredManifest.inferredPatternCount}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                      <div className="p-3.5 rounded-md border border-cream-200 bg-cream-50/40 space-y-2">
+                        <h3 className="font-semibold uppercase tracking-wider text-navy-400 text-[11px]">
+                          Layout Widths &amp; Grid / Flexbox ({ev.layoutWidths.length} widths, {ev.gridAndFlexStructures.length} containers)
+                        </h3>
+                        {ev.layoutWidths.slice(0, 5).map((lw, i) => (
+                          <div key={i} className="flex justify-between gap-2 font-mono text-[11px]">
+                            <span className="text-navy-500 truncate">{lw.provenance.selectorHint}</span>
+                            <span className="text-navy-400 shrink-0">
+                              {lw.renderedWidthPx}px (max {lw.cssMaxWidth})
+                            </span>
+                          </div>
+                        ))}
+                        {ev.gridAndFlexStructures.slice(0, 4).map((gf, i) => (
+                          <div key={`gf-${i}`} className="flex justify-between gap-2 font-mono text-[11px] text-navy-400">
+                            <span className="truncate">
+                              {gf.display} &middot; {gf.provenance.selectorHint}
+                            </span>
+                            <span className="shrink-0">
+                              {gf.trackCountEstimate ? `${gf.trackCountEstimate} cols` : gf.flexDirection || 'flow'} &middot; gap {gf.gap ?? 'none'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="p-3.5 rounded-md border border-cream-200 bg-cream-50/40 space-y-2">
+                        <h3 className="font-semibold uppercase tracking-wider text-navy-400 text-[11px]">
+                          Shared vs Page-Specific Components
+                        </h3>
+                        <div className="flex flex-wrap gap-1.5">
+                          {ev.sharedComponents.map((sc) => (
+                            <span
+                              key={sc.componentSignature}
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono text-[11px]"
+                            >
+                              <span>{sc.componentName}</span>
+                              <span>
+                                ({sc.pageCount}/{sc.totalPagesInspected})
+                              </span>
+                            </span>
+                          ))}
+                          {ev.sharedComponents.length === 0 && (
+                            <span className="text-navy-400">No repeated cross-page components verified.</span>
+                          )}
+                        </div>
+                        <div className="pt-1 space-y-1">
+                          {ev.pageSpecificSections.slice(0, 4).map((ps) => (
+                            <div key={ps.pageUrl} className="text-[11px] text-navy-500 truncate">
+                              <span className="font-mono text-navy-400">{ps.pageUrl}:</span>{' '}
+                              {ps.sections.length} route section(s)
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-md border border-cream-200 bg-cream-50/40 space-y-2">
+                        <h3 className="font-semibold uppercase tracking-wider text-navy-400 text-[11px]">
+                          Buttons, Forms &amp; Media ({ev.buttons.length} buttons, {ev.formControls.length} forms, {ev.mediaReferences.length} media)
+                        </h3>
+                        <div className="space-y-1">
+                          {ev.headerPatterns.slice(0, 2).map((hp, i) => (
+                            <div key={`hp-${i}`} className="text-[11px] text-navy-500 font-mono">
+                              Header ({hp.position}): {hp.navLinkCount} nav link(s), {hp.heightPx}px tall
+                            </div>
+                          ))}
+                          {ev.footerPatterns.slice(0, 1).map((fp, i) => (
+                            <div key={`fp-${i}`} className="text-[11px] text-navy-500 font-mono">
+                              Footer (~{fp.columnCountEstimate} cols): {fp.linkCount} link(s), {fp.heightPx}px tall
+                            </div>
+                          ))}
+                          {ev.responsiveComparison.observedShifts.slice(0, 3).map((shift, i) => (
+                            <div key={`sh-${i}`} className="text-[11px] text-navy-400">
+                              &bull; {shift}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-md border border-cream-200 bg-cream-50/40 space-y-2">
+                        <h3 className="font-semibold uppercase tracking-wider text-navy-400 text-[11px]">
+                          Visible Interactions ({ev.visibleInteractions.length})
+                        </h3>
+                        <div className="space-y-1 max-h-36 overflow-y-auto">
+                          {ev.visibleInteractions.slice(0, 6).map((vi, i) => (
+                            <div key={i} className="text-[11px] text-navy-500">
+                              <span className="font-mono font-semibold">[{vi.probeMode}]</span>{' '}
+                              {vi.triggerLabel}: <span className="text-navy-400">{vi.observedOutcome}</span>
+                            </div>
+                          ))}
+                          {ev.visibleInteractions.length === 0 && (
+                            <span className="text-[11px] text-navy-400">No interactive controls detected.</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {ev.uncertainties.length > 0 && (
+                      <div className="rounded-md border border-amber-200 bg-amber-50/70 p-3.5 space-y-1.5">
+                        <div className="flex items-center space-x-2 text-xs font-semibold text-amber-900">
+                          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          <span>Reported Uncertainties &amp; Unobservable Scope</span>
+                        </div>
+                        <ul className="list-disc pl-5 text-xs text-amber-900/90 space-y-0.5">
+                          {ev.uncertainties.map((u, idx) => (
+                            <li key={idx}>
+                              <span className="font-mono">[{u.category}]</span> {u.message}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </section>
+          )}
+
           {/* Structured Execution Audit Log */}
           <section
             aria-labelledby="audit-log-heading"
